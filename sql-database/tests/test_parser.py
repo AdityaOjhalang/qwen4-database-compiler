@@ -1,0 +1,764 @@
+"""Tests for task 1.3a: the SQL tokenizer and the expression parser.
+
+The heart of it: thousands of random expressions are rendered as bare
+SQLite text (no extra parentheses, so the text depends on the operator
+precedence being right), parsed with minidb.parser, rendered back with
+to_sql, and both texts are run in Python's sqlite3 - the results must be
+identical, value and type, every time. Fixed seed, so the run is
+deterministic.
+"""
+
+import random
+import sqlite3
+import string
+import unittest
+
+from minidb import SQLError
+from minidb.parser import (BlobLiteral, BoolLiteral, Between, BinaryOp,
+                           Case, Cast, Collate, ColumnRef, FloatLiteral,
+                           FuncCall, InList, IntegerLiteral, IsNull, Like,
+                           NullLiteral, Param, ResultItem, Select, StringLiteral,
+                           UnaryOp, parse, to_sql)
+from minidb.tokenizer import (BLOB, EOF, FLOAT, INT, NAME, PARAM, PUNCT,
+                              QNAME, STRING, tokenize)
+
+
+# ---------------------------------------------------------------------------
+# Tokenizer
+# ---------------------------------------------------------------------------
+
+class TestTokenizer(unittest.TestCase):
+    def kinds(self, sql):
+        return [(t.kind, t.value) for t in tokenize(sql) if t.kind != EOF]
+
+    def test_simple_statement(self):
+        self.assertEqual(
+            self.kinds("SELECT 1+2*3 AS a"),
+            [(NAME, "SELECT"), (INT, 1), (PUNCT, "+"), (INT, 2),
+             (PUNCT, "*"), (INT, 3), (NAME, "AS"), (NAME, "a")])
+
+    def test_numbers(self):
+        self.assertEqual(self.kinds("1 0x1F 0X1f 1. .5 1e-3 1_000 1E2 1.e5"),
+                         [(INT, 1), (INT, 31), (INT, 31), (FLOAT, 1.0),
+                          (FLOAT, 0.5), (FLOAT, 0.001), (INT, 1000),
+                          (FLOAT, 100.0), (FLOAT, 100000.0)])
+
+    def test_big_integer_is_exact(self):
+        toks = tokenize("9223372036854775808")
+        self.assertEqual(toks[0].value, 9223372036854775808)
+
+    def test_strings_and_blobs(self):
+        self.assertEqual(self.kinds("'it''s' '' x'00ff' X'AB'"),
+                         [(STRING, "it's"), (STRING, ""), (BLOB, b"\x00\xff"),
+                          (BLOB, b"\xab")])
+
+    def test_triple_quotes_need_no_special_case(self):
+        # '''x''' is just ' with an escaped ' on each side, as in SQLite.
+        self.assertEqual(self.kinds("'''x'''"), [(STRING, "'x'")])
+        self.assertEqual(self.kinds("''''''"), [(STRING, "''")])
+
+    def test_comments_are_skipped(self):
+        self.assertEqual(self.kinds("SELECT 1 /* mid */ + 2 -- end\n"),
+                         [(NAME, "SELECT"), (INT, 1), (PUNCT, "+"), (INT, 2)])
+
+    def test_unterminated_comment_runs_to_the_end(self):
+        # SQLite accepts this; so do we.
+        self.assertEqual(self.kinds("SELECT 1 /* x"),
+                         [(NAME, "SELECT"), (INT, 1)])
+
+    def test_quoted_names(self):
+        self.assertEqual(self.kinds('"a b" [c d] `e f`'),
+                         [(QNAME, "a b"), (QNAME, "c d"), (QNAME, "e f")])
+
+    def test_params(self):
+        self.assertEqual(self.kinds("? ?12 :n @n $n :N1"),
+                         [(PARAM, "?"), (PARAM, "?12"), (PARAM, ":n"),
+                          (PARAM, "@n"), (PARAM, "$n"), (PARAM, ":N1")])
+
+    def test_operators(self):
+        self.assertEqual(
+            self.kinds("1 || 2 << 3 >> 4 <= 5 >= 6 <> 7 != 8 == 9 & 0 | ~1"),
+            [(INT, 1), (PUNCT, "||"), (INT, 2), (PUNCT, "<<"), (INT, 3),
+             (PUNCT, ">>"), (INT, 4), (PUNCT, "<="), (INT, 5),
+             (PUNCT, ">="), (INT, 6), (PUNCT, "<>"), (INT, 7),
+             (PUNCT, "!="), (INT, 8), (PUNCT, "=="), (INT, 9),
+             (PUNCT, "&"), (INT, 0), (PUNCT, "|"), (PUNCT, "~"), (INT, 1)])
+
+    def test_positions_and_words(self):
+        toks = tokenize("SELECT 123")
+        self.assertEqual((toks[1].start, toks[1].end, toks[1].text),
+                         (7, 10, "123"))
+
+    def test_bad_text_raises_sqlerror(self):
+        for bad, word in [("!", "!"), ("1e", "1e"), ("123abc", "123abc"),
+                          ("0x", "0x"), ("'", "'"), ("'abc", "'abc"),
+                          ("[abc", "[abc"), (":", ":"), ("#", "#")]:
+            with self.subTest(bad=bad):
+                try:
+                    tokenize(bad)
+                except SQLError as exc:
+                    self.assertIsInstance(exc.position, int)
+                    self.assertEqual(exc.word, word)
+                else:
+                    self.fail("no SQLError for " + repr(bad))
+
+    def test_odd_and_bad_blob(self):
+        for bad in ["x'0'", "x'0g'", "x'zz'"]:
+            with self.subTest(bad=bad):
+                with self.assertRaises(SQLError):
+                    tokenize(bad)
+
+    def test_non_string_input(self):
+        with self.assertRaises(SQLError):
+            tokenize(b"SELECT 1")
+
+
+# ---------------------------------------------------------------------------
+# Parsing
+# ---------------------------------------------------------------------------
+
+class TestParseBasics(unittest.TestCase):
+    def expr(self, sql):
+        stmt = parse("SELECT " + sql)
+        self.assertIsInstance(stmt, Select)
+        return stmt.items[0].expr
+
+    def test_no_statement_gives_none(self):
+        for text in ["", "   ", "\t\r\n", "-- only a comment", "/* c */",
+                     ";", " ; ; ", "--x\n;\n/*y*/\n"]:
+            with self.subTest(text=text):
+                self.assertIsNone(parse(text))
+
+    def test_trailing_semicolon(self):
+        self.assertIsInstance(parse("SELECT 1;"), Select)
+        self.assertIsInstance(parse("SELECT 1 ; "), Select)
+
+    def test_two_statements_is_an_error(self):
+        with self.assertRaises(SQLError) as ctx:
+            parse("SELECT 1; SELECT 2")
+        self.assertIn("more than one statement", str(ctx.exception))
+
+    def test_modifiers(self):
+        self.assertIsNone(parse("SELECT 1").modifier)
+        self.assertEqual(parse("SELECT DISTINCT 1").modifier, "DISTINCT")
+        self.assertEqual(parse("select all 1").modifier, "ALL")
+
+    def test_where_and_limit(self):
+        stmt = parse("SELECT 1 WHERE 2 LIMIT 3 OFFSET 4")
+        self.assertEqual(to_sql(stmt), "SELECT 1 WHERE 2 LIMIT 3 OFFSET 4")
+        stmt = parse("SELECT 1 LIMIT 3")
+        self.assertIsNone(stmt.limit_offset)
+        # LIMIT a, b reads offset=a, limit=b, as SQLite does.
+        stmt = parse("SELECT 1 LIMIT 2, 3")
+        self.assertEqual(to_sql(stmt), "SELECT 1 LIMIT 3 OFFSET 2")
+
+    def test_case_insensitive_keywords(self):
+        self.assertEqual(to_sql(parse("select distinct 1 as a where 2 limit 3")),
+                         "SELECT DISTINCT 1 AS a WHERE 2 LIMIT 3")
+
+    def test_source_text_is_kept(self):
+        stmt = parse("SELECT 1 + 2 /*x*/, 3 AS b")
+        self.assertEqual([it.source for it in stmt.items], ["1 + 2", "3"])
+        self.assertEqual(stmt.items[1].alias, "b")
+
+    def test_aliases(self):
+        self.assertEqual(to_sql(parse("SELECT 1 AS a, 2 b, 3 AS \"c d\"")),
+                         "SELECT 1 AS a, 2 AS b, 3 AS \"c d\"")
+        self.assertEqual(parse("SELECT 1 AS a").items[0].alias, "a")
+
+    def test_literals(self):
+        self.assertEqual(self.expr("1_000").value, 1000)
+        self.assertEqual(self.expr("0x1F").value, 31)
+        self.assertEqual(self.expr("9223372036854775808").value,
+                         9223372036854775808)
+        self.assertIsInstance(self.expr("1."), FloatLiteral)
+        self.assertEqual(self.expr("1.").value, 1.0)
+        self.assertEqual(self.expr(".5").value, 0.5)
+        self.assertEqual(self.expr("1e-3").value, 0.001)
+        self.assertEqual(self.expr("'a''b'").value, "a'b")
+        self.assertEqual(self.expr("x'00ff'").value, b"\x00\xff")
+        self.assertIsInstance(self.expr("NULL"), NullLiteral)
+        self.assertIs(self.expr("TRUE").value, True)
+        self.assertIs(self.expr("false").value, False)
+
+    def test_column_refs(self):
+        ref = self.expr("t.a")
+        self.assertIsInstance(ref, ColumnRef)
+        self.assertEqual(ref.parts, [("t", False), ("a", False)])
+        ref = self.expr('t."a b"')
+        self.assertEqual(ref.parts, [("t", False), ("a b", True)])
+        self.assertEqual(to_sql(parse("SELECT [c d].e")), 'SELECT "c d".e')
+
+    def test_params(self):
+        for text in ["?", "?1", ":n", "@n", "$n", ":N1"]:
+            with self.subTest(text=text):
+                self.assertEqual(self.expr(text).text, text)
+
+    def test_binary_ops_and_precedence(self):
+        e = self.expr("1+2*3")
+        self.assertEqual((e.op, e.left.value, e.right.op),
+                         ("+", 1, "*"))
+        self.assertEqual(e.right.right.value, 3)
+        # || binds tighter than * (SQLite precedence table).
+        e = self.expr("1 || 2 * 3")
+        self.assertEqual(e.op, "*")
+        self.assertEqual(e.left.op, "||")
+        # relational binds tighter than equality.
+        e = self.expr("1 < 2 = 0")
+        self.assertEqual((e.op, e.left.op), ("=", "<"))
+        # shift/bitwise level, left associative.
+        e = self.expr("1 << 2 & 3")
+        self.assertEqual((e.op, e.left.op), ("&", "<<"))
+        e = self.expr("1 | 3 << 1")
+        self.assertEqual((e.op, e.left.op), ("<<", "|"))
+        # unary binds tighter than ||.
+        e = self.expr("-1 || 'a'")
+        self.assertIsInstance(e.left, UnaryOp)
+        # NOT is looser than the comparisons but tighter than AND.
+        e = self.expr("NOT 1 = 2")
+        self.assertEqual((e.op, e.operand.op), ("NOT", "="))
+        e = self.expr("NOT 1 AND 0")
+        self.assertEqual(e.op, "AND")
+        self.assertEqual(e.left.op, "NOT")
+        e = self.expr("1 AND NOT 0")
+        self.assertEqual(e.right.op, "NOT")
+        # OR is looser than AND.
+        e = self.expr("1 OR 0 AND 0")
+        self.assertEqual((e.op, e.right.op), ("OR", "AND"))
+
+    def test_infix_operators(self):
+        e = self.expr("x BETWEEN 1 AND 2")
+        self.assertIsInstance(e, Between)
+        self.assertFalse(e.negated)
+        e = self.expr("x NOT BETWEEN 1 AND 2")
+        self.assertTrue(e.negated)
+        e = self.expr("x IN (1, 2)")
+        self.assertIsInstance(e, InList)
+        self.assertEqual(len(e.items), 2)
+        e = self.expr("x NOT IN ()")
+        self.assertTrue(e.negated)
+        self.assertEqual(e.items, [])
+        e = self.expr("x LIKE 'a' ESCAPE '#'")
+        self.assertIsInstance(e, Like)
+        self.assertEqual(e.escape.value, "#")
+        e = self.expr("x NOT GLOB 'a'")
+        self.assertIsInstance(e, Like)
+        self.assertEqual(e.kind, "GLOB")
+        self.assertTrue(e.negated)
+
+    def test_is_forms(self):
+        e = self.expr("x IS NULL")
+        self.assertEqual((e.op, type(e.right).__name__),
+                         ("IS", "NullLiteral"))
+        e = self.expr("x IS NOT DISTINCT FROM y")
+        self.assertEqual(e.op, "IS NOT DISTINCT FROM")
+        e = self.expr("x IS DISTINCT FROM y")
+        self.assertEqual(e.op, "IS DISTINCT FROM")
+        e = self.expr("x IS TRUE")
+        self.assertEqual((e.op, e.right.value), ("IS", True))
+        e = self.expr("x ISNULL")
+        self.assertIsInstance(e, IsNull)
+        self.assertEqual(e.keyword, "ISNULL")
+        e = self.expr("x NOTNULL")
+        self.assertEqual(e.keyword, "NOTNULL")
+        e = self.expr("x NOT NULL")
+        self.assertEqual(e.keyword, "NOT NULL")
+
+    def test_between_bounds_levels(self):
+        # lo is read at the equality level, hi at the relational level.
+        e = self.expr("0 BETWEEN 0 = 1 AND 1")
+        self.assertIsInstance(e.low, BinaryOp)
+        e = self.expr("1 BETWEEN 0 AND 1 IS NULL")
+        self.assertIsInstance(e, BinaryOp)  # (1 BETWEEN 0 AND 1) IS NULL
+        self.assertEqual(e.op, "IS")
+
+    def test_like_pattern_level(self):
+        # The pattern is read at the relational level, so < goes inside.
+        e = self.expr("'a' LIKE 'a' < 2")
+        self.assertIsInstance(e, Like)
+        self.assertIsInstance(e.pattern, BinaryOp)
+        # ... but = does not.
+        e = self.expr("'a' LIKE 'a' = 1")
+        self.assertIsInstance(e, BinaryOp)
+        self.assertEqual(e.op, "=")
+
+    def test_case(self):
+        e = self.expr("CASE WHEN 1 THEN 2 ELSE 3 END")
+        self.assertIsInstance(e, Case)
+        self.assertIsNone(e.operand)
+        self.assertEqual(len(e.clauses), 1)
+        self.assertEqual(e.else_result.value, 3)
+        e = self.expr("CASE 1+1 WHEN 2 THEN 3 END")
+        self.assertIsInstance(e.operand, BinaryOp)
+
+    def test_cast_and_functions(self):
+        e = self.expr("CAST(1.7 AS DECIMAL(4, 2))")
+        self.assertIsInstance(e, Cast)
+        self.assertEqual(e.size_args, (4, 2))
+        e = self.expr("CAST(1 AS \"INT\")")
+        self.assertEqual(e.type_parts, [("INT", True)])
+        e = self.expr("count(*)")
+        self.assertIsInstance(e, FuncCall)
+        self.assertTrue(e.star)
+        e = self.expr("abs(DISTINCT -2)")
+        self.assertTrue(e.distinct)
+        self.assertEqual(len(e.args), 1)
+
+    def test_collate(self):
+        e = self.expr("x COLLATE nocase")
+        self.assertIsInstance(e, Collate)
+        self.assertEqual(e.name, "nocase")
+        e = self.expr("x COLLATE \"R TRIM\"")
+        self.assertTrue(e.quoted)
+
+    def test_bad_text_raises_sqlerror(self):
+        for bad in ["SELECT", "SELECT 1 +", "SELECT (1", "SELECT 1)",
+                    "SELECT ,", "SELECT 1,,2", "SELECT 1 foo bar",
+                    "SELECT CASE END", "SELECT CASE WHEN 1 END",
+                    "SELECT CAST(", "SELECT CAST(1 AS)", "SELECT 1 AS",
+                    "SELECT 1 LIMIT", "SELECT 1 WHERE", "SELECT 1 BETWEEN 1",
+                    "SELECT x IS", "SELECT 1 COLLATE", "SELCT 1",
+                    "SELECT 'abc", "SELECT [abc", "SELECT 1 #", "SELECT !",
+                    "SELECT 1 ESCAPE 2", "SELECT f(1", "SELECT (SELECT 1)"]:
+            with self.subTest(bad=bad):
+                try:
+                    parse(bad)
+                except SQLError as exc:
+                    self.assertTrue(exc.position is not None
+                                    or exc.word is not None,
+                                    "no position or word in: " + str(exc))
+                else:
+                    self.fail("no SQLError for " + repr(bad))
+
+    def test_only_sqlerror_escapes(self):
+        # Random junk of every kind: SQLError or a tree, never anything else.
+        rng = random.Random(4242)
+        pieces = ["SELECT", "select", "1", "0x", "1e", "+", "-", "*", "||",
+                  "'", '"', "[", "]", "`", "(", ")", ",", ";", "--", "/*",
+                  "*/", "?", ":", "@", "$", "!", "#", "~", "a b", "NULL",
+                  "CASE", "END", "CAST", "AS", "collate", "is", "not",
+                  "and", "or", "like", "between", "in", "x'0'", "'a''b'",
+                  "9223372036854775808", " ", "\t", "\n", "\x00", "\u00e9"]
+        alphabet = string.printable
+        for i in range(600):
+            n = rng.randint(1, 12)
+            text = "".join(rng.choice(pieces) for _ in range(n))
+            if i % 3 == 0:
+                text = "".join(rng.choice(alphabet)
+                               for _ in range(rng.randint(0, 30)))
+            with self.subTest(i=i, text=text):
+                try:
+                    r = parse(text)
+                    if r is not None:
+                        to_sql(r)
+                except SQLError:
+                    pass
+
+    def test_deep_nesting_and_chains(self):
+        text = "SELECT " + "("*100 + "1" + ")"*100
+        self.assertEqual(to_sql(parse(text)), "SELECT 1")
+        text = "SELECT " + "+".join(["1"] * 2000)
+        node = to_sql(parse(text))
+        self.assertEqual(node.count("+"), 1999)
+        text = "SELECT " + " AND ".join(["1"] * 2000)
+        node = to_sql(parse(text))
+        self.assertEqual(node.count("AND"), 1999)
+        # Right-nested and prefix chains as well.
+        text = "SELECT " + "1-(1-" * 500 + "0" + ")" * 500
+        self.assertTrue(to_sql(parse(text)))
+        text = "SELECT " + "NOT " * 2000 + "1"
+        self.assertTrue(to_sql(parse(text)))
+
+    def test_to_sql_example_from_the_brief(self):
+        self.assertEqual(to_sql(parse("SELECT 1+2*3 AS a")),
+                         "SELECT (1 + (2 * 3)) AS a")
+
+
+class TestToSql(unittest.TestCase):
+    def test_operators_are_parenthesized(self):
+        cases = [
+            ("SELECT 1+2*3", "SELECT (1 + (2 * 3))"),
+            ("SELECT 1*2+3", "SELECT ((1 * 2) + 3)"),
+            ("SELECT -1", "SELECT (- 1)"),
+            ("SELECT NOT 1", "SELECT (NOT 1)"),
+            ("SELECT 1 AND 0 OR 1", "SELECT ((1 AND 0) OR 1)"),
+            ("SELECT 1 IS NULL", "SELECT (1 IS NULL)"),
+            ("SELECT 1 ISNULL", "SELECT (1 ISNULL)"),
+            ("SELECT 1 NOT NULL", "SELECT (1 NOT NULL)"),
+            ("SELECT 1 BETWEEN 0 AND 2", "SELECT (1 BETWEEN 0 AND 2)"),
+            ("SELECT 1 NOT IN (2, 3)", "SELECT (1 NOT IN (2, 3))"),
+            ("SELECT 1 IN ()", "SELECT (1 IN ())"),
+            ("SELECT 'a' LIKE 'b' ESCAPE '#'",
+             "SELECT ('a' LIKE 'b' ESCAPE '#')"),
+            ("SELECT 1 COLLATE nocase", "SELECT (1 COLLATE nocase)"),
+            ("SELECT a || b", "SELECT (a || b)"),
+            ("SELECT x IS NOT DISTINCT FROM y",
+             "SELECT (x IS NOT DISTINCT FROM y)"),
+        ]
+        for text, want in cases:
+            with self.subTest(text=text):
+                self.assertEqual(to_sql(parse(text)), want)
+
+    def test_literals_are_normalized_but_equal(self):
+        cases = [
+            ("SELECT 1_000", "SELECT 1000"),
+            ("SELECT 0x1F", "SELECT 31"),
+            ("SELECT 1.", "SELECT 1.0"),
+            ("SELECT .5", "SELECT 0.5"),
+            ("SELECT 1e-3", "SELECT 0.001"),
+            ("SELECT 'it''s'", "SELECT 'it''s'"),
+            ("SELECT x'00FF'", "SELECT x'00ff'"),
+            ("SELECT NULL", "SELECT NULL"),
+            ("SELECT TRUE", "SELECT TRUE"),
+            ("SELECT 9223372036854775808", "SELECT 9223372036854775808"),
+        ]
+        for text, want in cases:
+            with self.subTest(text=text):
+                self.assertEqual(to_sql(parse(text)), want)
+
+    def test_case_and_cast_rendering(self):
+        # Branches render like any other operand: operators in
+        # parentheses, atoms bare.
+        self.assertEqual(
+            to_sql(parse("SELECT CASE WHEN a THEN b ELSE c END")),
+            "SELECT CASE WHEN a THEN b ELSE c END")
+        self.assertEqual(
+            to_sql(parse("SELECT CASE WHEN a+b THEN 1+2 END")),
+            "SELECT CASE WHEN (a + b) THEN (1 + 2) END")
+        self.assertEqual(
+            to_sql(parse("SELECT CASE x WHEN 1 THEN 2 END")),
+            "SELECT CASE x WHEN 1 THEN 2 END")
+        self.assertEqual(to_sql(parse("SELECT CAST(1 AS INT)")),
+                         "SELECT CAST(1 AS INT)")
+        self.assertEqual(to_sql(parse("SELECT CAST(1+1 AS INT)")),
+                         "SELECT CAST((1 + 1) AS INT)")
+
+    def test_functions(self):
+        self.assertEqual(to_sql(parse("SELECT count(*), f(DISTINCT 1)")),
+                         "SELECT count(*), f(DISTINCT 1)")
+
+    def test_built_from_the_tree_only(self):
+        # Comments and the original spacing are gone; only the tree remains.
+        self.assertEqual(to_sql(parse("SELECT 1  /* c */ +\n 2  AS  a  ")),
+                         "SELECT (1 + 2) AS a")
+
+    def test_none_and_junk_raise_sqlerror(self):
+        with self.assertRaises(SQLError):
+            to_sql(None)
+        with self.assertRaises(SQLError):
+            to_sql(42)
+
+    def test_alias_requoting(self):
+        self.assertEqual(to_sql(parse("SELECT 1 AS \"a b\"")),
+                         "SELECT 1 AS \"a b\"")
+        self.assertEqual(to_sql(parse("SELECT 1 AS [c d]")),
+                         "SELECT 1 AS \"c d\"")
+
+
+# ---------------------------------------------------------------------------
+# Equivalence with SQLite on random expressions
+# ---------------------------------------------------------------------------
+
+_BIN_PREC = {"OR": 1, "AND": 2, "=": 4, "==": 4, "!=": 4, "<>": 4,
+             "<": 5, "<=": 5, ">": 5, ">=": 5, "&": 6, "|": 6, "<<": 6,
+             ">>": 6, "+": 7, "-": 7, "*": 8, "/": 8, "%": 8, "||": 9}
+
+# Nodes that sit at the equality level and are not plain binary operators.
+_EQ_NODES = ("between", "in", "like", "glob", "isnull", "is")
+
+_STRINGS = ["'a'", "'abc'", "''", "'a''b'", "'xyz'", "'A'", "'ab'"]
+_FLOATS = ["0.5", "1.25", "3.75", "100.0", "0.001", "12345.678", "2.0"]
+_INTS = ["0", "1", "2", "3", "7", "10", "100", "1000"]
+_ODD_LITERALS = ["1_000", "0x1F", "0X1f", "1.", ".5", "1e-3", "1E2", "0x0"]
+# Literals only the spelling test uses: abs(-9223372036854775808) is a
+# run-time integer overflow in SQLite, so huge ints stay out of the random
+# expression pool (the spelling test only compares typeof and IS).
+_BIG_INTS = ["9223372036854775807", "9223372036854775808"]
+_BLOBS = ["x''", "x'00ff'", "x'616263'"]
+_KEYWORD_LITS = ["NULL", "TRUE", "FALSE"]
+_GLOB_CHARS = ["'a'", "'b'", "'*'", "'?'"]
+_LIKE_CHARS = ["'a'", "'b'", "'%'", "'_'"]
+_ESCAPE_CHARS = ["'#'", "'!'", "'~'"]
+_COLLATIONS = ["nocase", "binary", "RTRIM"]
+_CAST_TYPES = ["INTEGER", "TEXT", "REAL", "NUMERIC", "BLOB", "INT",
+               "VARCHAR(8)", "DECIMAL(4, 2)", "DOUBLE"]
+# Functions that are safe on any value in SQLite (no errors, no randomness,
+# no dates) so every generated expression evaluates.
+_FUNCS1 = ["abs", "length", "lower", "upper", "typeof", "hex", "quote"]
+_FUNCSN = [("coalesce", 2, 3), ("ifnull", 2, 2), ("nullif", 2, 2),
+           ("max", 2, 3), ("min", 2, 3), ("replace", 3, 3),
+           ("instr", 2, 2), ("ltrim", 1, 2), ("rtrim", 1, 2),
+           ("trim", 1, 2), ("round", 1, 2), ("substr", 2, 3)]
+
+
+class _Gen:
+    """Builds random expression trees whose bare rendering (no extra
+    parentheses) reads back in SQLite as exactly the same tree. Every
+    child slot uses the minimum precedence the SQLite grammar reads there,
+    so the rendered text can never regroup."""
+
+    def __init__(self, rng):
+        self.rng = rng
+
+    def leaf(self):
+        rng = self.rng
+        kind = rng.random()
+        if kind < 0.30:
+            return ("lit", rng.choice(_INTS))
+        if kind < 0.40:
+            return ("lit", rng.choice(_FLOATS))
+        if kind < 0.50:
+            return ("lit", rng.choice(_ODD_LITERALS))
+        if kind < 0.60:
+            return ("lit", rng.choice(_STRINGS))
+        if kind < 0.65:
+            return ("lit", rng.choice(_BLOBS))
+        if kind < 0.70:
+            return ("lit", rng.choice(_KEYWORD_LITS))
+        return ("lit", rng.choice(_INTS))
+
+    def expr(self, min_prec, depth):
+        rng = self.rng
+        opts = ["leaf"]
+        if depth > 0:
+            opts += ["case", "cast", "func", "func"]
+            if min_prec <= 11:
+                opts.append("unary")
+            if min_prec <= 10:
+                opts.append("collate")
+            binops = [op for op, p in _BIN_PREC.items() if p >= min_prec]
+            if binops:
+                opts.append("bin")
+            if min_prec <= 4:
+                opts += list(_EQ_NODES)
+            if min_prec <= 3:
+                opts.append("not")
+        kind = rng.choice(opts)
+        d = depth - 1
+        if kind == "leaf":
+            return self.leaf()
+        if kind == "unary":
+            return ("unary", rng.choice(["-", "+", "~"]),
+                    self.expr(11, d))
+        if kind == "collate":
+            return ("collate", self.expr(10, d), rng.choice(_COLLATIONS))
+        if kind == "bin":
+            binops = [op for op, p in _BIN_PREC.items() if p >= min_prec]
+            op = rng.choice(binops)
+            p = _BIN_PREC[op]
+            return ("bin", op, self.expr(p, d), self.expr(p + 1, d))
+        if kind == "not":
+            return ("not", self.expr(3, d))
+        if kind == "between":
+            return ("between", rng.random() < 0.3, self.expr(4, d),
+                    self.expr(4, d), self.expr(5, d))
+        if kind == "in":
+            n = rng.randint(0, 3)
+            return ("in", rng.random() < 0.3, self.expr(4, d),
+                    [self.expr(1, d) for _ in range(n)])
+        if kind == "like":
+            escape = rng.choice(_ESCAPE_CHARS) if rng.random() < 0.5 else None
+            return ("like", rng.random() < 0.3, self.expr(4, d),
+                    self.expr(5, d), escape)
+        if kind == "glob":
+            return ("glob", rng.random() < 0.3, self.expr(4, d),
+                    self.expr(5, d))
+        if kind == "isnull":
+            return ("isnull", self.expr(4, d),
+                    rng.choice(["ISNULL", "NOTNULL", "NOT NULL"]))
+        if kind == "is":
+            op = rng.choice(["IS", "IS NOT", "IS DISTINCT FROM",
+                             "IS NOT DISTINCT FROM"])
+            if rng.random() < 0.4:
+                right = ("lit", rng.choice(["NULL", "TRUE", "FALSE"]))
+            else:
+                right = self.expr(5, d)
+            return ("is", self.expr(4, d), op, right)
+        if kind == "case":
+            n = rng.randint(1, 3)
+            clauses = [(self.expr(1, d), self.expr(1, d)) for _ in range(n)]
+            operand = self.expr(1, d) if rng.random() < 0.3 else None
+            else_res = self.expr(1, d) if rng.random() < 0.5 else None
+            return ("case", operand, clauses, else_res)
+        if kind == "cast":
+            return ("cast", self.expr(1, d), rng.choice(_CAST_TYPES))
+        # func
+        if rng.random() < 0.15:
+            return ("func", "count", [], False, True)
+        name = rng.choice(_FUNCS1 + [f[0] for f in _FUNCSN])
+        lo_hi = None
+        for f in _FUNCSN:
+            if f[0] == name:
+                lo_hi = f
+        if name in _FUNCS1:
+            nargs = 1
+        else:
+            lo, hi = lo_hi[1], lo_hi[2]
+            nargs = rng.randint(lo, hi)
+        # DISTINCT needs one argument, and only the one-argument functions
+        # take it without a run-time arity error.
+        distinct = rng.random() < 0.15 and name in _FUNCS1
+        args = [self.expr(1, d) for _ in range(nargs)]
+        if name == "round" and nargs == 2:
+            args[1] = ("lit", rng.choice(["0", "1", "2"]))
+        if name == "substr" and nargs >= 2:
+            args[1] = ("lit", rng.choice(["1", "2"]))
+            if nargs == 3:
+                args[2] = ("lit", rng.choice(["1", "2", "3"]))
+        star = False
+        return ("func", name, args, distinct, star)
+
+    def render(self, node):
+        kind = node[0]
+        if kind == "lit":
+            return node[1]
+        if kind == "bin":
+            # node = ("bin", op, left, right)
+            return "%s %s %s" % (self.render(node[2]), node[1],
+                                 self.render(node[3]))
+        if kind == "unary":
+            return "%s %s" % (node[1], self.render(node[2]))
+        if kind == "collate":
+            return "%s COLLATE %s" % (self.render(node[1]), node[2])
+        if kind == "not":
+            return "NOT %s" % self.render(node[1])
+        if kind == "between":
+            # node = ("between", negated, operand, low, high)
+            return "%s %sBETWEEN %s AND %s" % (
+                self.render(node[2]), "NOT " if node[1] else "",
+                self.render(node[3]), self.render(node[4]))
+        if kind == "in":
+            # node = ("in", negated, operand, items)
+            items = ", ".join(self.render(i) for i in node[3])
+            return "%s %sIN (%s)" % (
+                self.render(node[2]), "NOT " if node[1] else "", items)
+        if kind == "like":
+            # node = ("like", negated, operand, pattern, escape)
+            text = "%s %sLIKE %s" % (
+                self.render(node[2]), "NOT " if node[1] else "",
+                self.render(node[3]))
+            if node[4] is not None:
+                text += " ESCAPE " + node[4]
+            return text
+        if kind == "glob":
+            # node = ("glob", negated, operand, pattern)
+            return "%s %sGLOB %s" % (
+                self.render(node[2]), "NOT " if node[1] else "",
+                self.render(node[3]))
+        if kind == "isnull":
+            return "%s %s" % (self.render(node[1]), node[2])
+        if kind == "is":
+            return "%s %s %s" % (self.render(node[1]), node[2],
+                                 self.render(node[3]))
+        if kind == "case":
+            parts = ["CASE"]
+            if node[1] is not None:
+                parts.append(self.render(node[1]))
+            for cond, result in node[2]:
+                parts.append("WHEN %s THEN %s" % (self.render(cond),
+                                                  self.render(result)))
+            if node[3] is not None:
+                parts.append("ELSE " + self.render(node[3]))
+            parts.append("END")
+            return " ".join(parts)
+        if kind == "cast":
+            return "CAST(%s AS %s)" % (self.render(node[1]), node[2])
+        # func
+        if node[4]:  # star
+            return node[1] + "(*)"
+        inner = ", ".join(self.render(a) for a in node[2])
+        if node[3]:
+            inner = "DISTINCT " + inner
+        return node[1] + "(" + inner + ")"
+
+
+class TestSqliteEquivalence(unittest.TestCase):
+    """The original bare text and the fully parenthesized to_sql text must
+    give the same result in SQLite, always. `x IS y` compares value and
+    type in one step (1 IS 1.0 is 0, NULL IS NULL is 1)."""
+
+    N_EXPR = 2000
+
+    def test_random_expressions(self):
+        rng = random.Random(20261224)
+        gen = _Gen(rng)
+        conn = sqlite3.connect(":memory:")
+        try:
+            for i in range(self.N_EXPR):
+                depth = rng.choice([1, 2, 2, 3, 3, 4])
+                node = gen.expr(1, depth)
+                text = gen.render(node)
+                original = "SELECT (" + text + ")"
+                stmt = parse("SELECT " + text)
+                self.assertIsNotNone(stmt, text)
+                rendered = to_sql(stmt)
+                with self.subTest(i=i, text=text, rendered=rendered):
+                    want = conn.execute(original + " IS (" + _strip_select(
+                        rendered) + ")").fetchone()[0]
+                    self.assertEqual(want, 1)
+        finally:
+            conn.close()
+
+    def test_random_literal_spellings(self):
+        # Every literal spelling must survive to_sql with the same value
+        # and type in SQLite.
+        rng = random.Random(777)
+        pool = _INTS + _FLOATS + _ODD_LITERALS + _STRINGS + _BLOBS \
+            + _KEYWORD_LITS + _BIG_INTS
+        conn = sqlite3.connect(":memory:")
+        try:
+            for i in range(500):
+                text = rng.choice(pool)
+                stmt = parse("SELECT " + text)
+                rendered = to_sql(stmt)
+                literal = _strip_select(rendered)
+                with self.subTest(i=i, text=text, rendered=rendered):
+                    a = conn.execute("SELECT typeof(" + text + ")").fetchone()[0]
+                    b = conn.execute("SELECT typeof(" + literal + ")").fetchone()[0]
+                    self.assertEqual(a, b)
+                    same = conn.execute(
+                        "SELECT (" + text + ") IS (" + literal + ")").fetchone()[0]
+                    self.assertEqual(same, 1)
+        finally:
+            conn.close()
+
+    def test_deep_text_still_parses_and_renders(self):
+        # SQLite itself refuses expression trees deeper than 1000, so the
+        # comparison stops there; the parse and the rendering must work.
+        text = "SELECT " + "+".join(["1"] * 900)
+        rendered = to_sql(parse(text))
+        conn = sqlite3.connect(":memory:")
+        try:
+            self.assertEqual(conn.execute(rendered).fetchone()[0], 900)
+        finally:
+            conn.close()
+        text = "SELECT " + "+".join(["1"] * 2000)
+        self.assertTrue(to_sql(parse(text)))
+
+    def test_big_integer_rules(self):
+        # 9223372036854775808 is a real, -9223372036854775808 an integer,
+        # in the original text and in the to_sql text alike.
+        conn = sqlite3.connect(":memory:")
+        try:
+            for text, want_type in [("9223372036854775808", "real"),
+                                    ("-9223372036854775808", "integer"),
+                                    ("- 9223372036854775808", "integer")]:
+                rendered = to_sql(parse("SELECT " + text))
+                with self.subTest(text=text):
+                    got = conn.execute(
+                        "SELECT typeof(" + rendered[len("SELECT "):] + ")"
+                    ).fetchone()[0]
+                    self.assertEqual(got, want_type)
+        finally:
+            conn.close()
+
+
+def _strip_select(rendered):
+    # to_sql renders the whole statement; the tests compare expressions.
+    prefix = "SELECT "
+    assert rendered.startswith(prefix)
+    return rendered[len(prefix):]
+
+
+if __name__ == "__main__":
+    unittest.main()

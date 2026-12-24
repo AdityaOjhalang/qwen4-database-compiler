@@ -347,5 +347,49 @@ every comparison. One put or delete therefore reads about the tree height
 plus the direct neighbours on each level plus the overflow pages it
 compares against - well under 100 pages in the tests, with a cache of 8.
 
+## SQL front end: tokenizer and parser (`minidb/tokenizer.py`, `minidb/parser.py`)
+
+The tokenizer turns text into tokens (name/quoted-name/int/float/string/
+blob/param/punct/eof) with offsets; keywords are not recognised there -
+every bare word is a name token and the parser matches them
+case-insensitively, so quoted names are never keywords. It follows the
+SQLite 3.49 tokenizer: underscores inside numbers, `1.` and `.5` and
+`1e-3` reals, hex literals, `''` string escaping (which makes `'''x'''`
+fall out as `'x'` with no special case), blob `x'00ff'` (odd or
+non-hex digits are one bad token, as in SQLite), `?`/`?N`/`:n`/`@n`/`$n`
+parameters, `--` and `/* */` comments (an unterminated block comment runs
+to the end, as SQLite does), and the same "unrecognized token" error
+spans. Every bad text raises `minidb.SQLError` (a DatabaseError) carrying
+the offset and the word; `parse`/`to_sql`/`tokenize` convert anything
+else (including RecursionError) to SQLError, so no other exception type
+escapes for any text.
+
+The parser is precedence climbing over the SQLite 3.49 operator table
+(highest first): unary `~ + -` and postfix COLLATE; `||`; `* / %`; `+ -`;
+`& | << >>`; `< <= > >=`; then the equality level `= == != <> IS [NOT]
+[DISTINCT FROM] BETWEEN IN LIKE GLOB ISNULL NOTNULL [NOT NULL]`; then
+prefix NOT; AND; OR. The grammar's odd corners are matched to what
+SQLite does, probed against sqlite3: LIKE's pattern is read at the
+relational level but BETWEEN's low bound at the equality level and its
+high bound at the relational level; `LIMIT a, b` reads offset=a, limit=b.
+Binary chains are read by a loop, so 2,000-term `+`/AND chains cost no
+stack (the module raises the recursion limit - pure-Python frames use no
+C stack in 3.11+ - and to_sql renders trees a few thousand deep).
+
+The tree keeps, per result item, the original text of the expression (the
+column name when there is no AS), the alias and whether it was quoted,
+and the statement keeps DISTINCT/ALL, WHERE and both LIMIT forms.
+Exactness rules for `to_sql`: an integer literal keeps its exact value
+(any size - SQLite itself decides real vs integer at run time, so
+`9223372036854775808` stays a real and `- 9223372036854775808` an
+integer); a real is rendered by Python's shortest round-trip repr (its
+original text, when the value has no SQL spelling, e.g. infinity from
+`1e400`); blobs as even lowercase hex; strings re-escaped with `''`;
+quoted names re-quoted only when needed. `to_sql` is built from the tree
+only, and every operator comes out in parentheses, so running its text
+in SQLite gives the same value and type as the original - the test suite
+checks that on 2,000 random bare expressions (fixed seed) with no extra
+parentheses, comparing with `x IS y`, which compares value and type.
+
 Crash durability (WAL) and the query planner are later layers; this file
 will be extended by them.

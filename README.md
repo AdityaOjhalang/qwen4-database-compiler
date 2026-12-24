@@ -46,10 +46,11 @@ Rules that changed on the way:
 | 1.2b Crash safety | 1 | **FAIL**: 1 of 4 random runs with several crashes cannot be opened again | 34 |
 | 1.2b Crash safety | 2 | **FAIL**: 2 of 9,621 random crash runs cannot be opened again | 37 |
 | 1.2b Crash safety | 3 | **PASS** | 28 |
+| 1.3a SQL parser | 1 | **FAIL**: accepts `SELECT WHERE`, misreads `2 + NOT 1` | 27 |
 
 | Passed first try | Passed after fixes | Failed | Not finished |
 |---|---|---|---|
-| 2 (tasks 1.1a, 1.2a) | 2 (tasks 1.1b, 1.2b) | 0 | 1 (task 1.1, too big, split into 1.1a and 1.1b) |
+| 2 (tasks 1.1a, 1.2a) | 2 (tasks 1.1b, 1.2b) | 0 | 2 (1.1, too big, split into 1.1a and 1.1b; 1.3a, on try 2) |
 
 Measured on the storage engine:
 

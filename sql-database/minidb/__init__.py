@@ -1,4 +1,5 @@
-"""minidb: a small SQL database built from scratch (layers 1-3: vfs, pager, btree)."""
+"""minidb: a small SQL database built from scratch (layers 1-3: vfs, pager,
+btree; plus the SQL front end: tokenizer and parser)."""
 
 from .vfs import OsVfs
 
@@ -12,4 +13,22 @@ class DatabaseLocked(DatabaseError):
     process. The lock is gone when the owner closes the file or dies."""
 
 
-__all__ = ["DatabaseError", "DatabaseLocked", "OsVfs"]
+class SQLError(DatabaseError):
+    """Raised for SQL text that cannot be read: a syntax error, an unknown
+    character, an unterminated literal. Carries the character offset of the
+    problem (position) and, when known, the word or token text it is about
+    (word); both appear in the message when present."""
+
+    def __init__(self, message, position=None, word=None):
+        self.message = message
+        self.position = position
+        self.word = word
+        text = message
+        if word is not None:
+            text += ' near "' + str(word) + '"'
+        if position is not None:
+            text += " at offset " + str(position)
+        super().__init__(text)
+
+
+__all__ = ["DatabaseError", "DatabaseLocked", "SQLError", "OsVfs"]
