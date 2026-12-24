@@ -6,7 +6,7 @@ A test of **Qwen4**, a language model that runs on one home PC. It gets three jo
 
 ## 1. Question and answer so far
 
-Can Qwen4 build hard, exact software alone, from a clear brief? So far: yes, but slowly, and only with a strict outside check. Its storage engine passes every hidden test after about 6.5 hours of work. The SQL parser took 2 more hours. On the way its own tests said "all fine" four times while the code still had serious bugs.
+Can Qwen4 build hard, exact software alone, from a clear brief? So far: yes, but slowly, and only with a strict outside check. Its storage engine passes every hidden test after about 6.5 hours of work. The SQL parser took 2 more hours. On the way its own tests said "all fine" six times while the code still had serious bugs.
 
 Six tasks are too few for a verdict on the model.
 
@@ -49,10 +49,11 @@ Rules that changed on the way:
 | 1.3a SQL parser | 1 | **FAIL**: accepts `SELECT WHERE`, misreads `2 + NOT 1` | 27 |
 | 1.3a SQL parser | 2 | TIME: 60,137 of 60,140 random texts right, one real bug left | 60 |
 | 1.3a SQL parser | 3 | **PASS** | 47 |
+| 1.3b Values and operators | 1 | TIME: two small bugs left | 60 |
 
 | Passed first try | Passed after fixes | Failed | Not finished |
 |---|---|---|---|
-| 2 (tasks 1.1a, 1.2a) | 3 (tasks 1.1b, 1.2b, 1.3a) | 0 | 1 (task 1.1, too big, split into 1.1a and 1.1b) |
+| 2 (tasks 1.1a, 1.2a) | 3 (tasks 1.1b, 1.2b, 1.3a) | 0 | 2 (1.1, too big, split into 1.1a and 1.1b; 1.3b continues) |
 
 Measured on the storage engine:
 
@@ -101,6 +102,8 @@ Told only that this was slow, it changed the file format, kept a set of page num
 **Good: the write-ahead log worked on the first try.** A commit writes only what changed, also for the list of free pages, and needs one sync to disk. A transaction may be much bigger than the memory limit: pages that do not fit wait in the log.
 
 **Good: it can throw away its own design.** When its first crash recovery failed, it did not patch it. It wrote a test that showed the failure, replaced the design with a simpler one, and went from 1 bad run in 4 to 1 in about 5,000, and then to 0 in 44,807. In the last try it also found and fixed a second bug of the same kind that nobody had told it about.
+
+**Good: it found a mistake in SQLite.** For some long decimal numbers SQLite is off by one in the last bit. Qwen4 tested 600 random numbers, found 71 such cases, kept the correct rounding and wrote the difference down in [NOTES.md](sql-database/NOTES.md). The judge had met the same difference in its own tests.
 
 **Mistake: big pieces of code before the first run.** In try 1 it threw away two broken drafts of the B+tree and had no tests when time ran out. One bug from that try would have shown up the first time a file was closed. The function returned one number, and the caller expected two:
 

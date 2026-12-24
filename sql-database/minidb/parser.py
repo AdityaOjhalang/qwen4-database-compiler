@@ -235,12 +235,19 @@ class BoolLiteral(Node):
 
 class ColumnRef(Node):
     """A column name: parts is a list of (text, quoted) pairs, as in
-    ("t", False), ("a b", True) for t."a b"."""
+    ("t", False), ("a b", True) for t."a b". quotes is the parallel
+    list of quoting characters - '"', '[' or '`' - or None for a bare
+    name. The evaluator needs the style: SQLite's string-literal
+    misfeature (a single unresolved double-quoted name is the text
+    inside the quotes) belongs to double quotes alone - probed:
+    `SELECT [abc]` and SELECT `abc` are "no such column" errors
+    while SELECT "abc" is the text 'abc'."""
 
-    __slots__ = ("parts",)
+    __slots__ = ("parts", "quotes")
 
-    def __init__(self, parts):
+    def __init__(self, parts, quotes=None):
         self.parts = parts
+        self.quotes = quotes if quotes is not None else [None] * len(parts)
 
     def sql(self):
         return ".".join(_quote_name(text, quoted) for text, quoted in self.parts)
@@ -611,8 +618,14 @@ class _Parser:
     def parse_result_item(self):
         start = self.peek().start
         expr = self.parse_expr()
-        last = self.toks[self.i - 1]
-        source = self.sql[start:last.end]
+        # The column name when there is no AS is the original text of
+        # the expression: from its first token up to the token that
+        # ends the item (a comma, WHERE, LIMIT, ';' or the end), with
+        # trailing whitespace cut. Comments inside that span are part
+        # of the name, as in SQLite: "SELECT 1 -- end" names its
+        # column "1 -- end" and "SELECT 1 /*x*/, 2" names the first
+        # column "1 /*x*/".
+        source = self.sql[start:self.peek().start].rstrip()
         alias = None
         quoted = False
         if self.at_kw("as"):
@@ -847,7 +860,8 @@ class _Parser:
             if self.peek(1).kind == PUNCT and self.peek(1).value == "(":
                 return self.parse_funccall()
             self.advance()
-            return self.dotted_ref([(tok.value, True)])
+            return self.dotted_ref([(tok.value, True)],
+                                   [self.sql[tok.start]])
         if tok.kind == NAME:
             word = tok.value.lower()
             if word == "case":
@@ -875,7 +889,7 @@ class _Parser:
                     return self.parse_funccall()
                 if nxt.kind == PUNCT and nxt.value == ".":
                     self.advance()
-                    return self.dotted_ref([(tok.value, False)])
+                    return self.dotted_ref([(tok.value, False)], [None])
                 self.advance()
                 return BoolLiteral(word == "true")
             if tok.value.upper() in _HEAD_BAD:
@@ -886,10 +900,10 @@ class _Parser:
             if self.peek(1).kind == PUNCT and self.peek(1).value == "(":
                 return self.parse_funccall()
             self.advance()
-            return self.dotted_ref([(tok.value, False)])
+            return self.dotted_ref([(tok.value, False)], [None])
         self.error("unexpected end of input", tok)
 
-    def dotted_ref(self, parts):
+    def dotted_ref(self, parts, quotes):
         while self.at_punct("."):
             if len(parts) >= 3:
                 # SQLite reads at most three parts: a.b.c works,
@@ -908,7 +922,9 @@ class _Parser:
                 self.error("expected a name after .", tok)
             self.advance()
             parts.append((tok.value, tok.kind == QNAME))
-        return ColumnRef(parts)
+            quotes.append(self.sql[tok.start] if tok.kind == QNAME
+                          else None)
+        return ColumnRef(parts, quotes)
 
     def parse_funccall(self):
         name_tok = self.advance()          # the function name

@@ -402,3 +402,94 @@ compared against sqlite3.
 
 Crash durability (WAL) and the query planner are later layers; this file
 will be extended by them.
+
+## Values, expressions and the database (`minidb/values.py`, `minidb/expr.py`, `minidb/database.py`)
+
+Task 1.3b: `SELECT` without tables gives exactly what SQLite 3.49 gives.
+Everything below was probed against the sqlite3 module of this Python
+(SQLite 3.49.1) - hundreds of targeted probes plus the differential suite
+in tests/test_expr.py (2,500 random expressions, 1,200 random statements,
+600 random param bindings, fixed seeds; values compared by type and repr).
+
+`values.py` holds the storage classes and their conversions: the
+numerify grammar (leading `\t\n\v\f\r ` only, one sign, digits; a dot or
+a real exponent makes it a REAL, trailing garbage does not), `float_to_text`
+('%.15g' with the '.0' rule, 'Inf', '0.0' for zero), the comparison type
+order (numbers < text < blob), the three collations (BINARY, ASCII-only
+NOCASE, RTRIM of spaces only) and `truth3`. The int64 conversion of text
+and blob (`prefix_int`) is NOT numerify: the first non-digit stops it
+('1e3' & 1 is 1, ~'1e3' is -2, '1e3' % 2 is 1.0), while a REAL truncates
+toward zero and saturates (1e19 & 1 is 1, so past INT64_MAX a real becomes
+INT64_MAX). `%` takes that conversion for its value but keeps the
+numerified types for its result: INTEGER only when both sides numerify to
+integers, else REAL.
+
+`expr.py` evaluates the tree lazily exactly where SQLite is: AND skips
+its right side on a false left but ALWAYS reads it on a NULL left; OR
+always reads both; IN stops at the first match; CASE/iif/ifnull/coalesce
+evaluate only the taken branch; nullif evaluates both; BETWEEN evaluates
+all three. The one compile-time exception: an AND with the literal
+integer 0 on either side (reached through nested ANDs) folds to 0 without
+reading anything - `nosuchcol AND 0` gives 0, while `0 OR nosuchcol`,
+`FALSE AND nosuchcol` or `? AND nosuchcol` (a bound 0) are errors.
+
+SQLite also checks the whole statement when it prepares it, before any
+row runs: every function name and argument count (typeof/abs/length take
+one, ifnull/nullif two, coalesce/iif two or more), and every column
+reference - in every CASE branch and iif argument, even untaken ones
+(`CASE WHEN 0 THEN nullif() ELSE 1 END` is the argument-count error).
+`validate_statement` makes those checks; the run-time laziness still
+decides which errors a run raises (the overflow of abs(INT64_MIN) in an
+untaken branch never happens). iif's probed extra-argument rule: the true
+branch is the 2nd argument, the false branch is the 3rd with three
+arguments and the 4th with four or more, and iif(0,2) is NULL.
+
+Quoted names carry the double-quoted-string misfeature: a single
+double-quoted name that resolves to no table or column is the text inside
+the quotes (`SELECT "A"` is 'A', `""` is ''), while [x], `x` and every
+multi-part name still error. The parser therefore records the quoting
+character of each part (`ColumnRef.quotes`, a parallel list - the (text,
+quoted) pairs are unchanged); with no tables in this layer, every
+single-part double-quoted name takes the misfeature. With the bare
+TRUE/FALSE keyword on the RIGHT of an IS form, the comparison is between
+truth values (256 IS NOT DISTINCT FROM TRUE is 1, 0 ... TRUE is 0, '1' ...
+TRUE is 1) - only the keyword itself and only on the right; BETWEEN and
+IN compare values even with TRUE inside.
+
+CAST results carry their type-name affinity into comparisons (a numeric
+affinity converts whole-number text on the other side, a TEXT affinity
+converts numbers to text, numeric beats text; IN takes the affinity of
+the operand only, and a multi-item IN ignores the items' collations
+entirely while a single-item list applies them). Collation names are
+validated where a comparison uses them, so `1 COLLATE bogus` alone is
+fine but `1 COLLATE bogus = 1` is an error.
+
+`database.py` runs the statement: prepare checks, then parameter binding
+(a sequence binds `?`/`?N`, a dict the named forms; a wrong count, a
+mixed style or an unbindable value is an SQLError - Python's sqlite3
+binds a sequence to named params with a DeprecationWarning, minidb does
+not), then WHERE, result items, LIMIT and OFFSET. Result items and
+LIMIT/OFFSET are evaluated even when WHERE filters the row; OFFSET is
+only read when LIMIT is not 0 (`LIMIT 0 OFFSET 'abc'` gives no rows and
+no error). A LIMIT/OFFSET value must be an exact integer (a whole REAL
+in range passes, whole-number text passes, '12abc' is a datatype
+mismatch). `Result.rowcount` is the number of rows returned (Python's
+sqlite3 reports -1 for SELECT, but a Result here is a finished snapshot).
+`Database.close()` just marks the database closed - this layer holds no
+files. LIKE, GLOB and every function outside the seven of this task
+(including count) are SQLError until the later function task; the module
+raises the recursion limit as the parser does, and 2,000-term `+`/AND
+chains and 100 nested parentheses evaluate (SQLite itself refuses trees
+deeper than 1000, so the differential tests stay at or below that).
+
+One deliberate deviation: SQLite's own literal parser (sqlite3AtoF) is
+not correctly rounded - 71 of 600 scanned random decimal literals with
+exponents in [-330, 308] came out 1 ULP off Python's float() (smallest
+|exponent| among them: 109; '1e-300' parses to 9.999999999999999e-301
+in SQLite). minidb converts decimal literals with Python's correctly-
+rounded float() and does not replicate the bug; the differential float
+pool avoids literals where SQLite's parser deviates (1e-310 in place of
+1e-300 - every other pool literal was checked to match). An earlier-layer fix in this task: the
+parser's result-item source text now runs to the token that ENDS the
+item (right-trimmed), so `SELECT 1 -- end` names its column "1 -- end"
+as SQLite does (test_parser.py updated).

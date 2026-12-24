@@ -158,9 +158,16 @@ class TestParseBasics(unittest.TestCase):
                          "SELECT DISTINCT 1 AS a WHERE 2 LIMIT 3")
 
     def test_source_text_is_kept(self):
+        # The source spans up to the token that ends the item, so the
+        # trailing comment is part of it, as in SQLite's column names.
         stmt = parse("SELECT 1 + 2 /*x*/, 3 AS b")
-        self.assertEqual([it.source for it in stmt.items], ["1 + 2", "3"])
+        self.assertEqual([it.source for it in stmt.items],
+                         ["1 + 2 /*x*/", "3"])
         self.assertEqual(stmt.items[1].alias, "b")
+        stmt = parse("SELECT 1 -- end")
+        self.assertEqual(stmt.items[0].source, "1 -- end")
+        stmt = parse("SELECT 1 LIMIT 2")
+        self.assertEqual(stmt.items[0].source, "1")
 
     def test_aliases(self):
         self.assertEqual(to_sql(parse("SELECT 1 AS a, 2 b, 3 AS \"c d\"")),

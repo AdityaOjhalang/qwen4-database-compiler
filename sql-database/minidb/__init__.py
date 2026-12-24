@@ -1,5 +1,5 @@
 """minidb: a small SQL database built from scratch (layers 1-3: vfs, pager,
-btree; plus the SQL front end: tokenizer and parser)."""
+btree; plus the SQL front end: tokenizer, parser, values and evaluator)."""
 
 from .vfs import OsVfs
 
@@ -31,4 +31,9 @@ class SQLError(DatabaseError):
         super().__init__(text)
 
 
-__all__ = ["DatabaseError", "DatabaseLocked", "SQLError", "OsVfs"]
+# Imported last: database.py (and expr.py with it) reads SQLError from
+# this package, which is fully defined by now.
+from .database import Database, connect
+
+__all__ = ["DatabaseError", "DatabaseLocked", "SQLError", "OsVfs",
+           "Database", "connect"]
