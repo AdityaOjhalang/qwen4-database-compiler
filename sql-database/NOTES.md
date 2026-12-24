@@ -53,26 +53,50 @@ child the right page's child0. Root split: two fresh pages, the root page is
 rewritten as an internal page pointing at them.
 
 A split shrinks the page it splits, so a neighbour that was compliant
-against the bigger page may now be able to absorb it. When a split's
-separator is inserted into the parent, `_repair_child_split` re-checks both
-halves with the level repair below (their outer siblings and the halves
-themselves). Redistributing children between the halves of a further split
-cannot create new sibling pairs (all of them were siblings before), so a
-split of the parent needs no repair of its own.
+against the bigger page may now be able to absorb it (and a half itself
+may be below the quarter). `put` therefore records every non-root split
+(`_op_splits`, deepest first - the recursion records them as it unwinds)
+and repairs them after the structural insert is complete: shallowest
+first, so a repair (which touches its own level and above) never frees a
+half recorded deeper down. `_repair_split` finds the halves' parent by
+descending to the left half's first key (a fresh descent, so an earlier
+repair that re-parented pages is handled), runs the level repair for both
+halves (page + its siblings, and the cascade above when a merge consumed
+a parent entry), and skips the right half when the left half's repair
+absorbed it - the survivor was validated by the merge loops, and the
+absorbed merge already raised the cascade flag. The root split needs no
+repair: its two fresh halves are siblings whose sizes sum to more than a
+page, so neither can absorb the other.
 
 ## Delete/put repair (merge-only)
 
-`_fixup` cascades from the leaf up to (but not through) the root. At every
-level it does two things: (1) it repairs the descent-path page - while the
-page is empty or below the fill rule, it merges the page into a sibling
-that can absorb its whole content; an empty internal page that no sibling
-can absorb borrows ONE separator entry from a sibling (`_borrow_one`: the
-bytes only rotate between the three pages, the fit of every page is
-unchanged, the sibling was nearly full and stays acceptable, and the leaf
+`delete`, and a `put` replacement that shrinks its page, run `_fixup`: it
+cascades from the leaf up to (but not through) the root. A shrinking
+replacement repairs even while the page stays acceptable: a smaller page
+can make a below-quarter neighbour newly absorbable (its exemption was
+only against the bigger page). At every level `_repair_page` does two
+things: (1) it repairs the descent-path page - while the page is empty or
+below the fill rule, it merges the page into a sibling that can absorb its
+whole content; an empty internal page that no sibling can absorb borrows
+ONE separator entry from a sibling (`_borrow_one`: the bytes only rotate
+between the three pages, the fit of every page is unchanged, and the leaf
 depth is untouched - bypassing the page instead would lift its child one
-level up and break the uniform leaf depth); (2) it merges the page's direct
-siblings that now violate the rule because the page shrank (the delete
-target, or a merge at the level below consumed one of their separators).
+level up and break the uniform leaf depth); the borrow then re-repairs the
+sibling, whose own other neighbour may now be absorbable into it. (2) it
+merges the page's direct siblings that now violate the rule because the
+page shrank (the delete target, a merge at the level below consumed one of
+their separators, or a junction merge under them).
+
+An internal merge re-parents the freed page's children under the
+survivor: the survivor's last old child and the freed page's child0 form
+ONE new sibling pair (the junction, at the level below). `_repair_junction`
+repairs it at once, depth-first: if the pair fits and one side is below
+the quarter, the left page absorbs the right one (a leaf pair drops the
+separator, an internal pair moves it down - the same arithmetic as
+check()). The merge shrinks the junction's parent (its loops re-check it)
+and the survivor gained a new right neighbour (it gets the loops at its
+own level; an internal survivor re-parents again, which is the same
+junction problem one level down).
 
 A merge consumes one entry of the parent page; it never splits an ancestor
 and never renumbers a page, so every descent-path link stays valid all the
@@ -84,10 +108,11 @@ number never changes).
 Why the loops terminate and stay correct: merging a violating page into a
 sibling that can absorb it always fits; the survivor can itself end up
 below the quarter (atomic variable-size entries), so the repair merges it
-again - every merge frees a page. Merging an empty page, or a sibling that
-violates only because its sibling shrank, always leaves an acceptable
-survivor: the merged page only grows, and every other sibling of it could
-not fit with one of the parts before the merge.
+again - every merge frees a page, and every worklist entry exists only
+because a merge happened, so the whole repair terminates. Merging an empty
+page, or a sibling that violates only because its sibling shrank, always
+leaves an acceptable survivor: the merged page only grows, and every other
+sibling of it could not fit with one of the parts before the merge.
 
 ## Fill rule (check + repair)
 

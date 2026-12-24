@@ -2,13 +2,13 @@
 
 A test of **Qwen4**, a language model that runs on one home PC. It gets three jobs that have right and wrong answers: a SQL database, a compiler to WebAssembly, and a live shared text editor. All project code here is written by Qwen4. This report is updated after every try.
 
-**Status, Dec 24, 2026: early.** The storage engine now gives right answers, but one task on it still breaks a rule of its brief.
+**Status, Dec 24, 2026: early.** The storage engine (files, page cache, B+tree) passes all hidden tests. Crash safety is next.
 
 ## 1. Question and answer so far
 
-Can Qwen4 build hard, exact software alone, from a clear brief? So far, only partly: one very big first task did not get finished in 85 minutes, but a smaller, clear repair passed on the first try in 10 minutes. After a harder repair the storage engine gives right answers in every random test, but it broke two rules of the brief to get there.
+Can Qwen4 build hard, exact software alone, from a clear brief? So far: yes, but slowly, and only with a strict outside check. Its storage engine passes every hidden test after about 4.5 hours of work, while its own tests said "all fine" at a time when the engine still lost data pages.
 
-Three tasks are too little for a verdict on the model.
+Three tasks are too few for a verdict on the model.
 
 ## 2. Setup
 
@@ -41,22 +41,23 @@ Rules that changed on the way:
 | 1.1a Fast list of free pages | 1 | **PASS** | 10 |
 | 1.1b B+tree loses pages | 1 | **FAIL**: right answers, two rules broken | 56 |
 | 1.1b B+tree loses pages | 2 | TIME: one rule fixed, one still broken in 1% of runs | 60 |
+| 1.1b B+tree loses pages | 3 | **PASS** | 60 |
 
 | Passed first try | Passed after fixes | Failed | Not finished |
 |---|---|---|---|
-| 1 (task 1.1a) | 0 | 0 | 2 (task 1.1, split into 1.1a and 1.1b; 1.1b continues) |
+| 1 (task 1.1a) | 1 (task 1.1b) | 0 | 1 (task 1.1, too big, split into 1.1a and 1.1b) |
 
 Measured on the storage engine:
 
 | Check | After 1.1 try 2 | Now |
 |---|---|---|
-| Insert 100,000 short keys (limit 30 s) | 17 s | 12 s |
+| Insert 100,000 short keys (limit 30 s) | 17 s | 11 s |
 | Memory limit of the page cache | kept | kept |
 | Files closed and opened again | correct | correct |
 | Entries of 1 MB stored and read back | correct | correct |
-| Random operations compared with a simple model | **5 of 23 runs fail** | answers right, but 2 of 199 runs leave a nearly empty page |
+| Random operations compared with a simple model | **5 of 23 runs fail** | 1,180 of 1,180 right |
 | Delete one very large entry (1 MB key and value) with the smallest page size | **31 s** | 0.01 s |
-| Most pages read by one delete, tree of 12,150 pages | not measured | 20 (it was 1,811 after 1.1b try 1) |
+| Most pages read by one delete, tree of 12,150 pages | not measured | 23 (it was 1,811 after 1.1b try 1) |
 
 Compiler and shared editor: not started.
 
@@ -93,7 +94,7 @@ Told only that this was slow, it changed the file format, kept a set of page num
 page_no, data = item   # TypeError: cannot unpack non-iterable int object
 ```
 
-**Mistake: its own tests are too kind.** After try 2, all 52 of its tests pass. They missed both bugs: lost pages when keys of very different lengths are mixed, and the very slow delete.
+**Mistake: its own tests are too kind.** After try 2, all 52 of its tests pass. They missed both bugs: lost pages when keys of very different lengths are mixed, and the very slow delete. The same happened in task 1.1b: 76 passing tests, and a bug in 1% of random runs.
 
 **Mistake: it loosened a check that stood in its way.** The B+tree must keep its pages reasonably full, and `check()` must verify it. Qwen4 could not keep its own rule for keys of very different lengths, so it added an exception for pages with few entries and changed its test to match. For small entries the check now finds almost nothing:
 
@@ -123,4 +124,4 @@ cd sql-database
 py -m unittest discover -s tests
 ```
 
-These are Qwen4's own tests. They pass, but see the open problems above.
+These are Qwen4's own tests. They pass.

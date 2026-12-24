@@ -492,6 +492,127 @@ class BTreeMixedRandomTests(TempDirCase):
         for seed in range(1, 5):
             self._mixed(seed, 4096, 64, 250)
 
+    def _split_repair_run(self, seed, psize, cache, nops):
+        """Put-split repair regression workload: keys of 0..2500+ bytes
+        over several shared prefixes, values up to 20000 bytes, growing
+        and shrinking; check() after every operation."""
+        p = self.make_pager(name="split-%d-%d.db" % (psize, seed),
+                            page_size=psize, cache_pages=cache)
+        t = BTree.create(p)
+        ref = {}
+        rnd = random.Random(seed)
+        prefixes = [bytes(rnd.getrandbits(8)
+                          for _ in range(rnd.choice([0, 8, 64, 300])))
+                    for _ in range(4)]
+        for i in range(nops):
+            r = rnd.random()
+            phase = i * 3 // nops
+            if phase == 1 and ref and r < 0.7:
+                dk = rnd.choice(list(ref))
+                self.assertTrue(t.delete(dk), "delete answer at op %d" % i)
+                del ref[dk]
+            elif r < 0.1 and ref:
+                dk = rnd.choice(list(ref))
+                self.assertEqual(t.delete(dk), dk in ref,
+                                 "delete answer at op %d" % i)
+                ref.pop(dk, None)
+            elif r < 0.15:
+                nk = (prefixes[0]
+                      + bytes(rnd.getrandbits(8)
+                              for _ in range(rnd.choice([0, 1, 100, 1000]))))
+                self.assertEqual(t.delete(nk), nk in ref,
+                                 "missing-delete at op %d" % i)
+                ref.pop(nk, None)
+            else:
+                pre = rnd.choice(prefixes)
+                k = (pre + bytes(rnd.getrandbits(8)
+                                 for _ in range(rnd.choice([0, 1, 2, 16,
+                                                            300, 2500]))))
+                v = bytes(rnd.getrandbits(8)
+                          for _ in range(rnd.choice([0, 5, 100, 2000,
+                                                     20000])))
+                t.put(k, v)
+                ref[k] = v
+            self.assertEqual(list(t.scan()), sorted(ref.items()),
+                             "scan at op %d" % i)
+            t.check()
+            self.assertEqual(
+                len(set(t.pages())) + p.free_count + 1, p.page_count,
+                "page leak at op %d" % i)
+        self.assertEqual(fill_violations(t), [])
+
+    def test_split_repair_seeds(self):
+        # Regression: put splits were never recorded for the post-insert
+        # repair, so a split could leave a half - or a half's sibling -
+        # below the fill rule. Seeds 30 and 46 on 512-byte pages failed
+        # check() at op 111 / 165 before the fix.
+        self._split_repair_run(30, 512, 8, 300)
+        self._split_repair_run(46, 512, 64, 300)
+        self._split_repair_run(7, 4096, 8, 300)
+
+    def _shrink_junction_run(self, seed, psize, cache, nops):
+        """Regression workload for the two shrink-repair holes: keys of
+        0..2500+ bytes over several shared prefixes, values up to 20000
+        bytes; check() after every operation, full scan every 25."""
+        p = self.make_pager(name="shrink-%d-%d.db" % (psize, seed),
+                            page_size=psize, cache_pages=cache)
+        t = BTree.create(p)
+        ref = {}
+        rnd = random.Random(seed)
+        prefixes = [bytes(rnd.getrandbits(8)
+                          for _ in range(rnd.choice([0, 8, 64, 300])))
+                    for _ in range(4)]
+        for i in range(nops):
+            r = rnd.random()
+            phase = i * 3 // nops
+            if phase == 1 and ref and r < 0.7:
+                dk = rnd.choice(list(ref))
+                self.assertTrue(t.delete(dk), "delete answer at op %d" % i)
+                del ref[dk]
+            elif r < 0.1 and ref:
+                dk = rnd.choice(list(ref))
+                self.assertEqual(t.delete(dk), dk in ref,
+                                 "delete answer at op %d" % i)
+                ref.pop(dk, None)
+            elif r < 0.15:
+                nk = (prefixes[0] + bytes(rnd.getrandbits(8)
+                                          for _ in range(rnd.choice([0, 1, 100, 1000]))))
+                self.assertEqual(t.delete(nk), nk in ref,
+                                 "missing-delete at op %d" % i)
+                ref.pop(nk, None)
+            else:
+                pre = rnd.choice(prefixes)
+                k = (pre + bytes(rnd.getrandbits(8)
+                                 for _ in range(rnd.choice([0, 1, 2, 16, 300, 2500]))))
+                v = bytes(rnd.getrandbits(8)
+                          for _ in range(rnd.choice([0, 5, 100, 2000, 20000])))
+                t.put(k, v)
+                ref[k] = v
+            try:
+                t.check()
+            except DatabaseError as e:
+                self.fail("seed %d op %d: %s" % (seed, i, e))
+            if i % 25 == 0:
+                self.assertEqual(list(t.scan()), sorted(ref.items()),
+                                 "scan at op %d" % i)
+                self.assertEqual(
+                    len(set(t.pages())) + p.free_count + 1, p.page_count,
+                    "page leak at op %d" % i)
+        self.assertEqual(fill_violations(t), [])
+
+    def test_shrink_and_junction_seeds(self):
+        # Regression: (a) a put replacement that shrinks its page while
+        # staying acceptable makes a below-quarter neighbour newly
+        # absorbable (seed 168, op 168); (b) an internal merge
+        # re-parents the freed page's children and forms a new sibling
+        # pair (the junction) that nothing repaired (seeds 66 op 519,
+        # 396 op 516 - a leaf pair, where the separator is dropped and
+        # not moved down - and 966 op 634).
+        self._shrink_junction_run(168, 512, 256, 1000)
+        self._shrink_junction_run(66, 512, 64, 1000)
+        self._shrink_junction_run(396, 512, 8, 1000)
+        self._shrink_junction_run(966, 512, 64, 1000)
+
     def test_grow_shrink_grow(self):
         # build up, tear down to a single empty root, build up again
         p = self.make_pager(page_size=512, cache_pages=8)

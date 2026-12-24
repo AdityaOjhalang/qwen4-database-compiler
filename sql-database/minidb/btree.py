@@ -727,6 +727,7 @@ class BTree:
             esz_new = self._entry_size(TYPE_LEAF, (kenc, venc))
             if found:
                 esz_old = self._entry_size(TYPE_LEAF, old)
+                used_before = page.used
                 page.entries[pos] = (kenc, venc)
                 page.used += esz_new - esz_old
             else:
@@ -743,10 +744,13 @@ class BTree:
                 return sep, right_no
             self._write(page_no, page)
             self._free_entry_chains(old)
-            if (found and page_no != self._root
-                    and page.used < self._quarter):
-                # a replace with a much smaller value can shrink the page
-                # below the fill rule; repair it like a delete would
+            if found and page_no != self._root and page.used < used_before:
+                # a replace can shrink the page. Below the quarter it must
+                # merge like a delete would; but even while the page stays
+                # acceptable, a smaller page can make a below-quarter
+                # neighbour newly absorbable (its exemption was only
+                # against the bigger page), so run the same repair: the
+                # level machinery merges such a neighbour into this page.
                 self._fixup(page_no, path)
             return None
         child = self._descend(page, key)
@@ -791,7 +795,7 @@ class BTree:
         through the left half, or lands on it), repair both halves with
         the level machinery, and - where a merge consumed an entry of
         the parent - cascade the repair up from the parent."""
-        first = self._read(l_no).entries[0][0]
+        first = self._load_key(self._read(l_no).entries[0][0])
         path = []
         pno = self._root
         while True:
@@ -811,8 +815,14 @@ class BTree:
         parent_no = ppath[-1]
         chain_l = ppath + [l_no]
         up = self._repair_level(chain_l, len(chain_l) - 1)
-        chain_r = ppath + [r_no]
-        up = self._repair_level(chain_r, len(chain_r) - 1) or up
+        # the left-half repair may have absorbed r_no into the survivor
+        # (loop 2 merges a violating sibling of l_no, and r_no is one):
+        # then r_no is gone and its content sits in a page the loops
+        # already validated. The merge set `up`, so the parent still
+        # cascades.
+        if self._find_child(self._read(parent_no), r_no) is not None:
+            chain_r = ppath + [r_no]
+            up = self._repair_level(chain_r, len(chain_r) - 1) or up
         if up:
             self._fixup(parent_no, ppath[:-1])
 
@@ -866,6 +876,10 @@ class BTree:
         self._write(right_no, right)
         # both pages hold different content now: a memo entry would be stale
         self._pop_memo(page_no, right_no)
+        if self._op_splits is not None:
+            # deepest split first: put repairs the recorded splits in
+            # reverse (shallowest first)
+            self._op_splits.append((page_no, right_no))
         sep = self._dup_sep(right_entries[0][0])
         return sep, right_no
 
@@ -881,6 +895,8 @@ class BTree:
         self._write(page_no, left)
         self._write(right_no, right)
         self._pop_memo(page_no, right_no)
+        if self._op_splits is not None:
+            self._op_splits.append((page_no, right_no))
         # entries[k] is consumed by the split (its key becomes the
         # separator, its child becomes the right page's child0), so the
         # separator may reuse the key's overflow chain: nobody else
@@ -922,9 +938,12 @@ class BTree:
 
         At every level the repair does two things: it repairs the page on
         the descent path (a page below the fill rule merges into a
-        sibling that can absorb its whole content; an empty page merges
-        or collapses), and then the page's direct siblings, which may
-        now violate the fill rule because their sibling shrank.
+        sibling that can absorb its whole content; an empty page merges,
+        borrows or collapses), and then the page's direct siblings, which
+        may now violate the fill rule because their sibling shrank. An
+        internal merge re-parents the freed page's children under the
+        survivor and so forms one new sibling pair at the level below
+        (the junction); _repair_page repairs that pair at once.
 
         The repair is merge-only. A merge removes one entry from the
         parent page; it never splits an ancestor and never renumbers a
@@ -957,115 +976,184 @@ class BTree:
 
     def _repair_level(self, chain, i):
         """Repair level i: the page chain[i] (a child of chain[i-1]) and
-        its direct siblings. Returns True when the cascade must continue
-        upward (a merge consumed a parent entry, or an empty leaf under
-        the root must collapse into it); False when nothing above this
-        level changed.
+        its direct siblings, plus every junction an internal merge forms
+        at the level below (see _repair_page). Returns True when the
+        cascade must continue upward (a merge consumed a parent entry, or
+        an empty page under the root must collapse into it); False when
+        nothing above this level changed."""
+        return self._repair_page(chain[i], chain[i - 1])
 
-        Merging a page that VIOLATES the rule into a sibling that can
-        absorb it can leave the survivor below the quarter (entries are
-        atomic), so the first loop merges again until the survivor is
-        acceptable. Merging an EMPTY page or a sibling that violates only
-        because this page shrank always leaves an acceptable survivor:
-        the merged page only grows, and every other sibling of it could
-        not fit with one of the parts before the merge. Every merge
-        frees a page, so both loops terminate."""
-        pno = chain[i]
-        parent_no = chain[i - 1]
+    def _repair_page(self, p_no, parent_no):
+        """Repair one page and its direct siblings under parent_no.
+
+        Loop 1 repairs the page itself: while it violates the fill rule,
+        merge it into a sibling that can absorb its whole content; an
+        empty internal page without an absorbing sibling borrows one
+        separator entry from a sibling. Loop 2 merges the siblings that
+        now violate because the page shrank (the delete target, a merge
+        at the level below consumed one of their separators, or a
+        junction merge under them).
+
+        An internal merge frees a page whose children are re-parented
+        under the survivor: the survivor's last old child and the freed
+        page's child0 form ONE new sibling pair (the junction, at the
+        level below). _repair_junction repairs it at once - depth-first,
+        before anything else touches the tree, so no queued page can go
+        stale. A pair merge shrinks the junction's parent, so the loops
+        re-check it; the pair survivor grew and gained a new right
+        neighbour, so it gets the loops at its own level. Every step
+        frees a page, so the repair terminates."""
         changed = False
-        # 1. the page itself: while it violates the fill rule, merge it
-        #    into a sibling that can absorb its whole content; an empty
-        #    internal page without an absorbing sibling collapses into
-        #    its parent (its single child takes its place and keeps
-        #    covering the same key range).
+        pno = p_no
         while True:
-            page = self._read(pno)
-            if page.count > 0 and page.used >= self._quarter:
+            # 1. the page itself: while it violates the fill rule, merge
+            #    it into a sibling that can absorb its whole content; an
+            #    empty internal page without an absorbing sibling
+            #    borrows one separator entry from a sibling (its single
+            #    child takes the page's place in the key range).
+            while True:
+                page = self._read(pno)
+                if page.count > 0 and page.used >= self._quarter:
+                    break
+                parent = self._read(parent_no)
+                idx = self._find_child(parent, pno)
+                if idx is None:
+                    raise DatabaseError(
+                        "internal error: page %d is not a child of page %d"
+                        % (pno, parent_no))
+                is_leaf = page.type == TYPE_LEAF
+                target = None
+                for sib_no, sep, side in self._siblings(parent, idx):
+                    sib = self._read(sib_no)
+                    extra = 0 if is_leaf else self._sep_size(sep)
+                    if page.used + sib.used + extra <= self._usable:
+                        target = (sib_no, side)
+                        break
+                if target is not None:
+                    pno, junc = self._merge(pno, parent_no, parent, idx,
+                                            target[0], target[1])
+                    changed = True
+                    if junc is not None:
+                        # the merge re-parented children under the
+                        # survivor: repair the new pair at once (it may
+                        # shrink the survivor; loop 1 re-checks it)
+                        self._repair_junction(pno, junc)
+                    continue
+                # no sibling can absorb the page: below the quarter it is
+                # then acceptable (the fill rule exempts it) - unless it is
+                # empty, which must not stay
+                if page.count == 0:
+                    if is_leaf:
+                        # an empty leaf always fits into a sibling (it adds
+                        # no bytes), so "no target" here means "no sibling":
+                        # put/delete cannot reach that state (a non-root
+                        # parent with a single child already violates the
+                        # rules). Under the root the collapse handles it.
+                        if parent_no == self._root:
+                            return True
+                        raise DatabaseError(
+                            "internal error: empty leaf %d has no sibling"
+                            % pno)
+                    sibs = self._siblings(parent, idx)
+                    if not sibs:
+                        if parent_no == self._root:
+                            return True
+                        raise DatabaseError(
+                            "internal error: empty internal page %d has no "
+                            "sibling" % pno)
+                    # An empty internal page that no sibling can absorb:
+                    # every sibling is then nearly full (it could not take
+                    # the separator entry), so every sibling holds enough
+                    # entries to spare one. Rotate one separator entry from
+                    # a sibling down into the page: the bytes only move
+                    # between the three pages, the fit of every page is
+                    # unchanged (the page was unabsorbable before and stays
+                    # unabsorbable), and the leaf depth is untouched.
+                    sib_no, _sep, side = sibs[0]
+                    self._borrow_one(pno, parent_no, parent, idx, sib_no, side)
+                    changed = True
+                    # the borrow shrank the sibling by one entry: its own
+                    # other neighbour may now be absorbable into it, so
+                    # repair the sibling at its level (the sibling is not
+                    # a sibling of the empty page, loop 2 would not see it)
+                    self._repair_page(sib_no, parent_no)
+                    continue
                 break
-            parent = self._read(parent_no)
-            idx = self._find_child(parent, pno)
-            if idx is None:
-                raise DatabaseError(
-                    "internal error: page %d is not a child of page %d"
-                    % (pno, parent_no))
-            is_leaf = page.type == TYPE_LEAF
-            target = None
-            for sib_no, sep, side in self._siblings(parent, idx):
-                sib = self._read(sib_no)
-                extra = 0 if is_leaf else self._sep_size(sep)
-                if page.used + sib.used + extra <= self._usable:
-                    target = (sib_no, side)
-                    break
-            if target is not None:
-                pno = self._merge(pno, parent_no, parent, idx,
-                                  target[0], target[1])
-                changed = True
-                continue
-            # no sibling can absorb the page: below the quarter it is
-            # then acceptable (the fill rule exempts it) - unless it is
-            # empty, which must not stay
-            if page.count == 0:
-                if is_leaf:
-                    # an empty leaf always fits into a sibling (it adds
-                    # no bytes), so "no target" here means "no sibling":
-                    # put/delete cannot reach that state (a non-root
-                    # parent with a single child already violates the
-                    # rules). Under the root the collapse handles it.
-                    if parent_no == self._root:
-                        return True
+            # 2. the direct siblings of the (surviving) page: their sibling
+            #    shrank during this operation, so a sibling below the
+            #    quarter may now fit into it. Merge such a sibling into
+            #    the survivor until none is left.
+            shrunk = False
+            while True:
+                page = self._read(pno)
+                parent = self._read(parent_no)
+                idx = self._find_child(parent, pno)
+                if idx is None:
                     raise DatabaseError(
-                        "internal error: empty leaf %d has no sibling"
-                        % pno)
-                sibs = self._siblings(parent, idx)
-                if not sibs:
-                    if parent_no == self._root:
-                        return True
-                    raise DatabaseError(
-                        "internal error: empty internal page %d has no "
-                        "sibling" % pno)
-                # An empty internal page that no sibling can absorb:
-                # every sibling is then nearly full (it could not take
-                # the separator entry), so every sibling holds enough
-                # entries to spare one. Rotate one separator entry from
-                # a sibling down into the page: the bytes only move
-                # between the three pages, the fit of every page is
-                # unchanged (the page was unabsorbable before and stays
-                # unabsorbable), the sibling stays at least a quarter
-                # full, and the leaf depth is untouched - so the page
-                # is acceptable afterwards.
-                sib_no, _sep, side = sibs[0]
-                self._borrow_one(pno, parent_no, parent, idx, sib_no, side)
-                changed = True
-                continue
-            break
-        # 2. the direct siblings of the (surviving) page: their sibling
-        #    shrank during this operation (the delete target, or a merge
-        #    at the level below consumed one of their separators), so a
-        #    sibling below the quarter may now fit into it. Merge such a
-        #    sibling into the survivor until none is left.
-        while True:
-            page = self._read(pno)
-            parent = self._read(parent_no)
-            idx = self._find_child(parent, pno)
-            if idx is None:
-                raise DatabaseError(
-                    "internal error: page %d is not a child of page %d"
-                    % (pno, parent_no))
-            is_leaf = page.type == TYPE_LEAF
-            victim = None
-            for sib_no, sep, side in self._siblings(parent, idx):
-                sib = self._read(sib_no)
-                if sib.count > 0 and sib.used >= self._quarter:
-                    continue  # acceptable, cannot be a violation
-                extra = 0 if is_leaf else self._sep_size(sep)
-                if page.used + sib.used + extra <= self._usable:
-                    victim = (sib_no, side)
+                        "internal error: page %d is not a child of page %d"
+                        % (pno, parent_no))
+                is_leaf = page.type == TYPE_LEAF
+                victim = None
+                for sib_no, sep, side in self._siblings(parent, idx):
+                    sib = self._read(sib_no)
+                    if sib.count > 0 and sib.used >= self._quarter:
+                        continue  # acceptable, cannot be a violation
+                    extra = 0 if is_leaf else self._sep_size(sep)
+                    if page.used + sib.used + extra <= self._usable:
+                        victim = (sib_no, side)
+                        break
+                if victim is None:
                     break
-            if victim is None:
+                pno, junc = self._merge(pno, parent_no, parent, idx,
+                                        victim[0], victim[1])
+                changed = True
+                if junc is not None:
+                    shrunk = self._repair_junction(pno, junc) or shrunk
+            if not shrunk:
                 return changed
-            pno = self._merge(pno, parent_no, parent, idx,
-                              victim[0], victim[1])
-            changed = True
+            # a junction merge under pno shrank it below the rule after
+            # loop 1 passed: repair the page again
+    def _repair_junction(self, s_no, pos):
+        """An internal merge freed a page whose children are now children
+        of the survivor s_no: the child pair at positions pos-1 and pos
+        of s_no - the survivor's last old child and the freed page's
+        child0, separated by the entry the merge moved down - became
+        direct siblings. If the pair fits on one page and one side is
+        below the quarter, merge them: the left page survives (like
+        every _merge), which shrinks s_no. The survivor grew at the
+        junction and its right neighbour is new, so repair it at its own
+        level - the junction under it first, because its own level
+        repair may free it. Returns True when s_no lost entries (it may
+        violate now and its loops must re-check it)."""
+        s = self._read(s_no)
+        a_no = self._child_no(s, pos - 1)
+        b_no = self._child_no(s, pos)
+        a = self._read(a_no)
+        b = self._read(b_no)
+        # a leaf pair merge drops the separator (like every leaf merge);
+        # an internal pair merge moves it down into the merged page
+        extra = 0 if a.type == TYPE_LEAF else self._sep_size(s.entries[pos - 1][0])
+        shrunk = False
+        if (a.used + b.used + extra <= self._usable
+                and (a.used < self._quarter or b.used < self._quarter)):
+            n_old_a = len(a.entries)
+            a_internal = a.type == TYPE_INTERNAL
+            idx = self._find_child(s, a_no)
+            if idx is None or idx != pos - 1:
+                raise DatabaseError(
+                    "internal error: junction child %d is not at position "
+                    "%d of page %d" % (a_no, pos - 1, s_no))
+            self._merge(a_no, s_no, s, idx, b_no, "R")
+            shrunk = True
+            if a_internal:
+                # the survivor re-parented the freed page's children:
+                # the same junction problem one level down
+                self._repair_junction(a_no, n_old_a + 1)
+            # the survivor grew and gained a new right neighbour (and may
+            # still be below the quarter): repair it at its own level
+            if self._repair_page(a_no, s_no):
+                shrunk = True
+        return shrunk
 
     def _collapse_root(self):
         """The root has a single child left: collapse that child into the
@@ -1116,8 +1204,12 @@ class BTree:
         """Merge page `pno` with its sibling `sib_no`: the left page
         survives, the right page is freed, the parent separator between
         them is consumed (a leaf merge drops it; an internal merge moves
-        it down into the merged page). Returns the surviving page number.
-        The caller verified that the merged content fits on one page."""
+        it down into the merged page). Returns (survivor_no, junction):
+        junction is the position, among the survivor's children, of the
+        freed page's child0 - the freed page's children are re-parented
+        under the survivor and form one new sibling pair with the
+        survivor's last old child (None for a leaf merge). The caller
+        verified that the merged content fits on one page."""
         if side == "R":
             left_no, right_no, left_idx = pno, sib_no, idx
         else:
@@ -1140,6 +1232,7 @@ class BTree:
         merged_used = left.used + right.used + extra
         if merged_used > self._usable:
             raise DatabaseError("internal error: merge does not fit on a page")
+        n_old = len(left.entries)
         left.used = merged_used
         left.entries = new_entries
         left.count = len(new_entries)
@@ -1160,7 +1253,12 @@ class BTree:
             # inside the merged page); free its overflow chain
             self._free_chain(sep_entry[0][2])
         self._write(parent_no, parent)
-        return left_no
+        if left.type == TYPE_LEAF:
+            return left_no, None
+        # the moved entry (index n_old) pairs with the freed page's
+        # child0: that child sits at position n_old + 1 among the
+        # survivor's children, next to the survivor's last old child
+        return left_no, n_old + 1
 
     def _borrow_one(self, pno, parent_no, parent, idx, sib_no, side):
         """Move ONE separator entry from the sibling `sib_no` into the
