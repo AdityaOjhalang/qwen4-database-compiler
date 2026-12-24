@@ -27,9 +27,11 @@ still raise (like the overflow of abs(INT64_MIN)).
 Integer arithmetic is exact and overflows into a REAL; `%` and the
 bitwise operators go through int64 conversion (truncating toward zero,
 saturating); a negative shift count swaps the direction (probed:
-5 << -1 is 2, 5 >> -1 is 10); shifts of 64 or more give 0. Text and
-blob to number, float to text, comparisons, the three-valued logic and
-the collations all live in values.py.
+5 << -1 is 2, 5 >> -1 is 10) and a count above 63 is clamped - a left
+shift then gives 0, a right shift keeps the sign (probed: -1 << 64 is
+0 but -1 >> 64 is -1, -7 >> 100 is -1). Text and blob to number,
+float to text, comparisons, the three-valued logic and the collations
+all live in values.py.
 
 The functions of this task: typeof, coalesce, ifnull, nullif, iif,
 abs, length - matched to SQLite's argument counts (coalesce and iif
@@ -49,7 +51,7 @@ from .parser import (BinaryOp, BoolLiteral, BlobLiteral, Between, Case,
                      FuncCall, InList, IntegerLiteral, IsBool, IsNull,
                      Like, NullLiteral, Param, ResultItem, Select,
                      StringLiteral, UnaryOp)
-from .values import (INT64_MAX, INT64_MIN, check_collation, compare,
+from .values import (INT64_MAX, INT64_MIN, _WS, check_collation, compare,
                      fits_int64, float_to_text, numerify, to_int64,
                      trunc_div, trunc_mod, truth3, value_text, wrap64)
 
@@ -62,6 +64,14 @@ if sys.getrecursionlimit() < 20000:
 _NO_FUNCTION = "no such function: %s"
 _NO_COLUMN = "no such column: %s"
 _NO_COLLATION = "no such collation sequence: %s"
+
+# The CAST promotion window: a numerified REAL becomes an INTEGER only
+# while its whole value stays in [-2^51, 2^51) (probed: '2251799813685247.0'
+# casts to the int 2251799813685247 but '2251799813685248.0' and '1e16'
+# stay reals; '-2251799813685248.0' casts to the int -2251799813685248
+# while '-2251799813685249.0' stays a real).
+_PROMOTE_LO = -(2 ** 51)
+_PROMOTE_HI = 2 ** 51
 
 
 def _wrong_args(name):
@@ -297,8 +307,12 @@ def _eval_binary(node, env):
             # 5 >> 1 = 2, 5 >> -1 is 5 << 1 = 10, 7 >> -2 is 28).
             shift_left = not shift_left
             k = -k
-        if k >= 64:
-            return 0
+        if k > 63:
+            # SQLite clamps the count to 63: a left shift of 64 or more
+            # loses every bit, a right shift keeps the sign bit (probed:
+            # -1 << 64 is 0 but -1 >> 64 is -1, -7 >> 100 is -1,
+            # 5 << -64 is 0, -12345678901234 >> 64 is -1).
+            return 0 if shift_left else i1 >> 63
         if shift_left:
             return wrap64(i1 << k)
         return i1 >> k                    # Python's >> is arithmetic
@@ -702,8 +716,18 @@ def _eval_cast(node, env):
         if isinstance(v, float):
             return v
         if isinstance(v, str):
-            return float(numerify(v))
-        return float(numerify(bytes(v).decode("latin-1")))
+            text = v
+        else:
+            text = bytes(v).decode("latin-1")
+        n = numerify(text)
+        # The sign applies even when no digits follow it (probed:
+        # CAST('-' AS REAL), CAST('-0' AS REAL), CAST('- 3' AS REAL),
+        # CAST(x'2D' AS REAL) are all -0.0, CAST('+0' AS REAL) is
+        # 0.0); numerify gives the int 0 for those, so the sign has
+        # to be read back from the text.
+        if n == 0 and text.lstrip(_WS).startswith("-"):
+            return -0.0
+        return float(n)
     if affinity == "text":
         if isinstance(v, (bytes, bytearray)):
             return bytes(v).decode("utf-8", "surrogateescape")
@@ -715,13 +739,27 @@ def _eval_cast(node, env):
             return bytes(v)
         return value_text(v).encode("utf-8", "surrogateescape")
     # NUMERIC affinity: numbers stay, text and blob go through
-    # numerify with its integer promotion ('12' is the int 12, '1.7'
-    # is the real 1.7, 'abc' is the int 0).
+    # numerify - and a numerified REAL that is a whole number inside
+    # the promotion window becomes an INTEGER (probed: CAST('3.0' AS
+    # NUMERIC) is the int 3, CAST('1e2' AS NUMERIC) is the int 100,
+    # CAST('-0.0' AS NUMERIC) is the int 0). A REAL input never
+    # promotes (CAST(3.0 AS NUMERIC) stays the real 3.0, CAST(-0.0 AS
+    # NUMERIC) stays -0.0), and neither does a whole real outside the
+    # window or an infinity (CAST('1e16' AS NUMERIC), CAST('1e19' AS
+    # NUMERIC) and CAST('1e400' AS NUMERIC) stay reals). The
+    # promotion belongs to the CAST only - the arithmetic and % keep
+    # the numerified REAL ('3.0' + 0 is 3.0, probed).
     if isinstance(v, (int, float)):
         return v
     if isinstance(v, str):
-        return numerify(v)
-    return numerify(bytes(v).decode("latin-1"))
+        n = numerify(v)
+    else:
+        n = numerify(bytes(v).decode("latin-1"))
+    if isinstance(n, float) and math.isfinite(n) and n == int(n):
+        whole = int(n)
+        if _PROMOTE_LO <= whole < _PROMOTE_HI:
+            return whole
+    return n
 
 
 # --------------------------------------------------------------------------

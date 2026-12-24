@@ -655,6 +655,43 @@ class TestBitwise(Base):
         self.val("SELECT 1<<-9223372036854775808", 0)
         self.val("SELECT typeof(5<<-1)", "integer")
 
+    def test_shift_counts_are_clamped_at_63(self):
+        # SQLite clamps a shift count to 63 (probed): a left shift of
+        # 64 or more loses every bit (0), a right shift keeps the sign
+        # bit - it becomes an arithmetic >> 63, so -1 >> 100 is -1.
+        self.val("SELECT -1<<64", 0)
+        self.val("SELECT -1<<100", 0)
+        self.val("SELECT -7<<100", 0)
+        self.val("SELECT -1<<123456789", 0)
+        self.val("SELECT 5<<1000", 0)
+        self.val("SELECT -12345678901234<<100", 0)
+        # A right shift of 64 or more keeps the sign (>> 63).
+        self.val("SELECT -1>>64", -1)
+        self.val("SELECT -1>>100", -1)
+        self.val("SELECT -1>>123456789", -1)
+        self.val("SELECT -7>>100", -1)
+        self.val("SELECT -7>>1000", -1)
+        self.val("SELECT -12345678901234>>64", -1)
+        self.val("SELECT -12345678901234>>100", -1)
+        # A positive value still clamps to 0 (5 >> 63 is 0).
+        self.val("SELECT 5>>64", 0)
+        self.val("SELECT 12345678901234>>64", 0)
+        # A negative count swaps the direction first, then clamps.
+        self.val("SELECT -1<<-64", -1)        # -1 >> 64 -> -1
+        self.val("SELECT -1<<-100", -1)
+        self.val("SELECT -7<<-100", -1)       # -7 >> 100 -> -1
+        self.val("SELECT -1>>-64", 0)         # -1 << 64 -> 0
+        self.val("SELECT -1>>-100", 0)
+        self.val("SELECT 5<<-64", 0)          # 5 >> 64 -> 0
+        self.val("SELECT 5>>-64", 0)          # 5 << 64 -> 0
+        # A huge count from a real saturates to INT64_MAX, then clamps.
+        self.val("SELECT -1>>1e30", -1)
+        self.val("SELECT -1<<1e30", 0)
+        self.val("SELECT -1>>63.5", -1)
+        self.val("SELECT -1>>1e-2", -1)       # count 0
+        self.val("SELECT typeof(-1>>100)", "integer")
+        self.val("SELECT typeof(-7>>-100)", "integer")
+
     def test_shift_operands_convert(self):
         self.val("SELECT '2'<<'3'", 16)
         self.val("SELECT 1.5<<1", 2)
@@ -982,6 +1019,18 @@ class TestCast(Base):
         self.val("SELECT cast(x'31' as real)", 1.0)
         self.val("SELECT cast(9223372036854775807 as real)",
                  9.223372036854776e18)
+        # A leading '-' makes a zero result negative zero (probed):
+        # the sign applies even when no digits follow it.
+        self.val("SELECT cast('-0' as real)", -0.0)
+        self.val("SELECT cast('-' as real)", -0.0)
+        self.val("SELECT cast('-0.0' as real)", -0.0)
+        self.val("SELECT cast(' - 3' as real)", -0.0)
+        self.val("SELECT cast('-x' as real)", -0.0)
+        self.val("SELECT cast(x'2D' as real)", -0.0)      # the blob '-'
+        self.val("SELECT cast('+0' as real)", 0.0)
+        self.val("SELECT cast('0' as real)", 0.0)
+        self.val("SELECT cast('-1e-400' as real)", -0.0)  # underflow keeps sign
+        self.val("SELECT typeof(cast('-0' as real))", "real")
 
     def test_to_blob(self):
         # Probed: a number becomes the bytes of its text.
@@ -1057,6 +1106,62 @@ class TestCast(Base):
         self.val("SELECT cast(x'ff' as numeric)", 0)
         self.val("SELECT cast(x'392E35' as numeric)", 9.5)
         self.val("SELECT cast('12abc' as numeric)", 12)
+
+    def test_numeric_promotion_of_whole_text(self):
+        # A numerified REAL that is a whole number inside the promotion
+        # window [-2^51, 2^51) becomes an INTEGER (probed); outside the
+        # window, a REAL input, or an infinity it stays a REAL.
+        # Exponent and decimal texts promote.
+        self.val("SELECT cast('1e2' as numeric)", 100)
+        self.val("SELECT cast('1e3' as numeric)", 1000)
+        self.val("SELECT cast('3.0' as numeric)", 3)
+        self.val("SELECT cast('12.5e2' as numeric)", 1250)
+        self.val("SELECT cast('5.e3' as numeric)", 5000)
+        self.val("SELECT cast('-1.5e2' as numeric)", -150)
+        self.val("SELECT cast('8.000' as numeric)", 8)
+        self.val("SELECT cast('  12.5e2' as numeric)", 1250)
+        self.val("SELECT cast('1e2abc' as numeric)", 100)
+        self.val("SELECT cast('-0.0' as numeric)", 0)
+        self.val("SELECT typeof(cast('1e2' as numeric))", "integer")
+        self.val("SELECT typeof(cast('3.0' as numeric))", "integer")
+        # The promotion window: whole numbers inside [-2^51, 2^51)
+        # promote, at or past it they stay real; -2^51 itself promotes.
+        self.val("SELECT cast('2251799813685247.0' as numeric)",
+                 2251799813685247)
+        self.val("SELECT cast('-2251799813685248.0' as numeric)",
+                 -2251799813685248)
+        self.val("SELECT cast('2251799813685248.0' as numeric)",
+                 2251799813685248.0)
+        self.val("SELECT cast('-2251799813685249.0' as numeric)",
+                 -2251799813685249.0)
+        self.val("SELECT typeof(cast('2251799813685248.0' as numeric))",
+                 "real")
+        # Whole texts outside the window stay real.
+        self.val("SELECT cast('1e16' as numeric)", 1e16)
+        self.val("SELECT cast('1e19' as numeric)", 1e19)
+        self.val("SELECT cast('9223372036854775808' as numeric)",
+                 9.223372036854776e18)
+        self.val("SELECT cast('4503599627370496.0' as numeric)",
+                 4503599627370496.0)
+        self.val("SELECT typeof(cast('1e16' as numeric))", "real")
+        # Non-whole and infinite texts stay real.
+        self.val("SELECT cast('3.5' as numeric)", 3.5)
+        self.val("SELECT cast('1e-2' as numeric)", 0.01)
+        self.val("SELECT cast('1e400' as numeric)", float("inf"))
+        # A REAL input never promotes.
+        self.val("SELECT cast(3.0 as numeric)", 3.0)
+        self.val("SELECT cast(-0.0 as numeric)", -0.0)
+        self.val("SELECT cast(1e2 as numeric)", 100.0)
+        self.val("SELECT typeof(cast(3.0 as numeric))", "real")
+        # Blobs promote like text.
+        self.val("SELECT cast(x'31322E30' as numeric)", 12)   # '12.0'
+        self.val("SELECT cast(x'316532' as numeric)", 100)    # '1e2'
+        self.val("SELECT cast(x'312E35' as numeric)", 1.5)    # '1.5'
+        # Other numeric-affinity type names promote the same way.
+        self.val("SELECT cast('1e2' as date)", 100)
+        self.val("SELECT cast('3.0' as boolean)", 3)
+        self.val("SELECT cast('1e2' as decimal(10,5))", 100)
+        self.val("SELECT cast('3.0' as)", 3)
 
 
 # ---------------------------------------------------------------------------
@@ -2025,6 +2130,63 @@ class TestRandomExpressions(unittest.TestCase):
             sqls.append(sql)
             params.append(given)
         self.fuzz(sqls, params)
+
+    def test_random_shift_and_cast_forms(self):
+        # Focused differential fuzz for the two behaviours the general
+        # pools did not reach: a shift count of any size or sign (the
+        # count is clamped at 63 - a left shift then gives 0, a right
+        # shift keeps the sign), and CAST of whole / exponent / boundary
+        # number texts to every target (the NUMERIC promotion window).
+        # The SQL is built directly, not through _Gen, so it stays clear
+        # of unrelated constructs; every form below was probed to agree.
+        rng = random.Random(8675309)
+        lefts = ["-1", "-7", "5", "0", "1", "12345678901234",
+                 "-12345678901234", "255", "63", "64",
+                 "9223372036854775807", "-9223372036854775808",
+                 "2147483647", "-2147483648", "'5'", "'-3'", "'1e3'",
+                 "3.9", "-3.7", "1e19", "1e300", "x'0102'", "2.5",
+                 "0.5", "-0.5"]
+        counts = ["0", "1", "5", "30", "62", "63", "64", "65", "100",
+                  "1000", "123456789", "-1", "-2", "-63", "-64", "-100",
+                  "-123456789", "'5'", "'1'", "1e30", "5.9", "63.5",
+                  "1e-2", "9223372036854775808", "-9223372036854775808",
+                  "2.5", "'1e3'", "0.5", "1e-30"]
+        texts = ["'1e2'", "'3.0'", "'12.5e2'", "'5.e3'", "'-1.5e2'",
+                 "'8.000'", "'  12.5e2'", "'1e2abc'", "'1e16'", "'1e19'",
+                 "'3.5'", "'1e-2'", "'1e400'", "'0.0'", "'-0.0'", "'0'",
+                 "'-0'", "'2251799813685247.0'", "'2251799813685248.0'",
+                 "'-2251799813685248.0'", "'-2251799813685249.0'",
+                 "'9223372036854775808'", "'12.9'", "'1.5'", "'.5'", "'5.'",
+                 "'1e-400'", "'0012.50'", "'-1e400'",
+                 "'123456789012345678901234567890'", "'1e3'", "' 7 '",
+                 "'+5'", "'0x10'", "x'31322E30'", "x'316532'", "x'312E35'",
+                 "x'41'", "x'31'", "1e2", "3.0", "-0.0", "100", "1.5",
+                 "9223372036854775807", "-1", "0"]
+        targets = ["NUMERIC", "INT", "INTEGER", "REAL", "FLOAT", "DOUBLE",
+                   "TEXT", "BLOB", "VARCHAR(255)", "DECIMAL(10,5)", "DATE",
+                   "BOOLEAN", "CHAR", "STRING", "NOTE", "time", "numeric",
+                   "Int", "DATETIME", ""]
+        sqls = []
+        for _ in range(700):                       # plain shifts
+            sqls.append("SELECT %s %s %s"
+                        % (rng.choice(lefts), rng.choice(["<<", ">>"]),
+                           rng.choice(counts)))
+        for _ in range(700):                       # plain CASTs
+            t, tgt = rng.choice(texts), rng.choice(targets)
+            sqls.append("SELECT CAST(%s AS)" % t if not tgt
+                        else "SELECT CAST(%s AS %s)" % (t, tgt))
+        for _ in range(300):                       # CAST of a shift
+            inner = "%s %s %s" % (rng.choice(lefts), rng.choice(["<<", ">>"]),
+                                  rng.choice(counts))
+            tgt = rng.choice(targets)
+            sqls.append("SELECT CAST(%s AS)" % inner if not tgt
+                        else "SELECT CAST(%s AS %s)" % (inner, tgt))
+        for _ in range(300):                       # a shift of a CAST
+            sqls.append("SELECT CAST(%s AS %s) %s %s"
+                        % (rng.choice(texts), rng.choice(["NUMERIC", "INT",
+                                                          "REAL", "TEXT"]),
+                           rng.choice(["<<", ">>"]), rng.choice(counts)))
+        self.fuzz(sqls, None)
 
 
 if __name__ == "__main__":

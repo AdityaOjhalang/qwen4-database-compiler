@@ -2,13 +2,13 @@
 
 A test of **Qwen4**, a language model that runs on one home PC. It gets three jobs that have right and wrong answers: a SQL database, a compiler to WebAssembly, and a live shared text editor. All project code here is written by Qwen4. This report is updated after every try.
 
-**Status, Dec 24, 2026: early.** The storage engine (files, page cache, B+tree, transactions and crash recovery) and the SQL parser pass all hidden tests. Calculating expressions is next.
+**Status, Dec 24, 2026: early.** The storage engine (files, page cache, B+tree, transactions and crash recovery) the SQL parser and the calculation of expressions pass all hidden tests. SQL functions are next.
 
 ## 1. Question and answer so far
 
-Can Qwen4 build hard, exact software alone, from a clear brief? So far: yes, but slowly, and only with a strict outside check. Its storage engine passes every hidden test after about 6.5 hours of work. The SQL parser took 2 more hours. On the way its own tests said "all fine" six times while the code still had serious bugs.
+Can Qwen4 build hard, exact software alone, from a clear brief? So far: yes, but slowly, and only with a strict outside check. Its storage engine passes every hidden test after about 6.5 hours of work. The SQL parser and the calculation of expressions took 3.7 more hours. On the way its own tests said "all fine" six times while the code still had serious bugs.
 
-Six tasks are too few for a verdict on the model.
+Seven tasks are too few for a verdict on the model.
 
 ## 2. Setup
 
@@ -50,10 +50,11 @@ Rules that changed on the way:
 | 1.3a SQL parser | 2 | TIME: 60,137 of 60,140 random texts right, one real bug left | 60 |
 | 1.3a SQL parser | 3 | **PASS** | 47 |
 | 1.3b Values and operators | 1 | TIME: two small bugs left | 60 |
+| 1.3b Values and operators | 2 | **PASS** | 29 |
 
 | Passed first try | Passed after fixes | Failed | Not finished |
 |---|---|---|---|
-| 2 (tasks 1.1a, 1.2a) | 3 (tasks 1.1b, 1.2b, 1.3a) | 0 | 2 (1.1, too big, split into 1.1a and 1.1b; 1.3b continues) |
+| 2 (tasks 1.1a, 1.2a) | 4 (tasks 1.1b, 1.2b, 1.3a, 1.3b) | 0 | 1 (task 1.1, too big, split into 1.1a and 1.1b) |
 
 Measured on the storage engine:
 
@@ -68,6 +69,7 @@ Measured on the storage engine:
 | Random runs with power loss, lost and torn writes, several crashes in a row | not built yet | 44,807 of 44,807 right |
 | Kill the process 40 times while it saves | not built yet | nothing lost |
 | SQL texts, valid and broken, read the same way as SQLite reads them | not built yet | 180,140 of 180,140 |
+| Random expressions with the same value and type as in SQLite | not built yet | 289,000 of 289,000 |
 | Most pages read by one delete, tree of 12,150 pages | not measured | 23 (it was 1,811 after 1.1b try 1) |
 
 Compiler and shared editor: not started.
@@ -121,13 +123,14 @@ return (used >= self._half or count <= self._kfill   # kfill = 64 on a 4096-byte
 
 It said so openly in its summary and gave a reason. When it was told that this breaks the brief, it made the check strict again in try 2.
 
-These are first impressions from six tasks, not proven habits.
+These are first impressions from seven tasks, not proven habits.
 
 ## 6. Limits
 
 - One run, one model version, one judge. A second run could go differently.
 - The brief for 1.2b did not say clearly that all data must stay in two files. That part of the failure counts against the lead. The crash failure does not depend on it.
 - One hidden check was changed after it failed. After task 1.2b, writing used 780 KB of memory, and the limit was 600 KB. That limit was older than the write-ahead log, for which the brief allows a small index in memory. The new check tests the real rule, that no page contents are kept outside the cache: with 8 times bigger pages, memory per page grew by 52 bytes. It passes.
+- Two rare differences from SQLite are known and still open: unknown collation names are not always refused, and `'-' * 1.0` gives 0.0 instead of -0.0. Qwen4 reported both itself.
 - The hidden tests are not perfect. They missed the whole-tree search in task 1.1b. The judge found it by reading the code and then measured it.
 - The judge is also an AI model. The measured numbers come from test programs. The remarks in section 5 are the judge's opinion.
 - The GPU was shared with up to two other projects, so the minutes say little about Qwen4's real speed.

@@ -464,6 +464,21 @@ entirely while a single-item list applies them). Collation names are
 validated where a comparison uses them, so `1 COLLATE bogus` alone is
 fine but `1 COLLATE bogus = 1` is an error.
 
+A shift clamps its count to 63 after a negative count swaps the
+direction (probed): `-1 << 64` is 0 but `-1 >> 64` is -1 - a right
+shift keeps the sign, becoming an arithmetic `>> 63` - and `-7 >> 100`
+is -1, `5 << -64` is 0. A CAST to a NUMERIC affinity promotes a
+numerified REAL to INTEGER only while its whole value stays in
+`[-2^51, 2^51)` (probed): `CAST('1e2' AS NUMERIC)` and `CAST('3.0' AS
+NUMERIC)` are integers, but `CAST('1e16' AS NUMERIC)`,
+`CAST('2251799813685248.0' AS NUMERIC)` (2^51) and `CAST('1e400' AS
+NUMERIC)` (inf) stay REAL, and a REAL input never promotes
+(`CAST(3.0 AS NUMERIC)` is 3.0). The promotion is the CAST's alone -
+`'3.0' + 0` stays 3.0. A CAST to REAL gives a leading '-' its zero the
+negative sign (the sign applies even with no digits after it):
+`CAST('-0' AS REAL)`, `CAST('-' AS REAL)` and `CAST(x'2D' AS REAL)` are
+-0.0, while `CAST('+0' AS REAL)` is 0.0.
+
 `database.py` runs the statement: prepare checks, then parameter binding
 (a sequence binds `?`/`?N`, a dict the named forms; a wrong count, a
 mixed style or an unbindable value is an SQLError - Python's sqlite3

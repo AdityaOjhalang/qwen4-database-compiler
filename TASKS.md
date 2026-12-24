@@ -12,7 +12,7 @@ Each piece is one module of about 400 lines. 60 min per try. Two TIMEs on one ta
 - [x] 1.2a (hard) log format, begin/commit/rollback, big transactions that spill
 - [x] 1.2b (hard) recovery, checkpoint, lock
 - [x] 1.3a (medium) tokenizer + parser for expressions and SELECT without tables
-- [ ] 1.3b (hard) values: affinity, comparison, arithmetic, CAST, number to text
+- [x] 1.3b (hard) values: affinity, comparison, arithmetic, CAST, number to text
 - [ ] 1.3c (hard) functions, LIKE, GLOB, CASE, IN, collations, params
 - [ ] 1.4a (hard) record format, catalog, CREATE/DROP TABLE, INSERT
 - [ ] 1.4b (hard) one-table SELECT, ORDER BY, LIMIT, UPDATE, DELETE, constraints
