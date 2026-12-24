@@ -9,7 +9,7 @@ import types
 import unittest
 
 from minidb import DatabaseError
-from minidb.btree import BTree, TYPE_LEAF, OFF_TYPE
+from minidb.btree import BTree, TYPE_LEAF, TYPE_INTERNAL, OFF_TYPE
 from minidb.pager import Pager
 from minidb.vfs import OsVfs
 
@@ -85,6 +85,50 @@ def all_leaves(t):
                 walk(c)
 
     walk(t.root)
+    return out
+
+
+def fill_violations(t):
+    """Every non-root page that violates the minimum-fill rule, found by
+    walking the tree independently of check(): a page below a quarter
+    full whose whole content would fit into a direct sibling (same
+    parent) - the sibling's used bytes plus, for an internal page, the
+    separator entry a merge moves down - or an empty non-root page."""
+    out = []
+
+    def child_sibs(page, pos):
+        sibs = []
+        if pos >= 1:
+            sibs.append((t._child_no(page, pos - 1), page.entries[pos - 1][0]))
+        if pos + 1 <= page.count:
+            sibs.append((t._child_no(page, pos + 1), page.entries[pos][0]))
+        return sibs
+
+    def walk(pno, sibs, is_root):
+        page = t._read(pno)
+        if not is_root:
+            if page.count == 0:
+                out.append((pno, "empty"))
+            elif page.used < t._quarter:
+                for s, sep in sibs:
+                    sp = t._read(s)
+                    extra = 0 if page.type == TYPE_LEAF else t._sep_size(sep)
+                    if page.used + sp.used + extra <= t._usable:
+                        out.append((pno, "used %d + sibling %d used %d"
+                                    " + extra %d fits"
+                                    % (page.used, sp.used, extra)))
+        if page.type == TYPE_INTERNAL:
+            if page.count == 0:
+                walk(page.child0, [], False)
+            else:
+                walk(page.child0,
+                     [(page.entries[0][1], page.entries[0][0])], False)
+                for i in range(page.count - 1):
+                    walk(page.entries[i][1], child_sibs(page, i + 1), False)
+                walk(page.entries[page.count - 1][1],
+                     child_sibs(page, page.count), False)
+
+    walk(t.root, [], True)
     return out
 
 
@@ -380,18 +424,9 @@ class BTreeRandomTests(TempDirCase):
             self.assertEqual(t.get(k), b"v" * 30)
         self.assertEqual(list(t.scan()),
                          [(k, b"v" * 30) for k in sorted(keys[1900:])])
-        # and no page is nearly empty beyond the documented rule: a
-        # non-root leaf is acceptable when it is half full in bytes, holds
-        # at most K_FILL entries (atomic variable-size entries make a
-        # stricter rule unreachable), or is a quarter full
-        for leaf in all_leaves(t):
-            if leaf != t.root:
-                pg = t._read(leaf)
-                self.assertTrue(
-                    pg.used >= t._usable // 2 or pg.count <= t._kfill
-                    or pg.used >= t._usable // 4,
-                    "leaf %d too empty: used %d count %d"
-                    % (leaf, pg.used, pg.count))
+        # and no page is left in a violating state: below a quarter full
+        # while a direct sibling could hold its whole content, or empty
+        self.assertEqual(fill_violations(t), [])
 
 
 class BTreeMixedRandomTests(TempDirCase):
@@ -493,28 +528,26 @@ class BTreeMixedRandomTests(TempDirCase):
         self.assertEqual(len(list(t.scan())), len(ref))
 
 
-class BTreeGiveBackTests(TempDirCase):
-    """The give-back step: a page that is below the fill rule, cannot
-    merge (the merged page would still violate the rule) and cannot
-    borrow enough (the sibling is too small to spare entries while
-    staying acceptable) pushes its own boundary entries back to the
-    sibling until it holds at most K_FILL entries. Both states below are
-    fully compliant to start with; a single delete drives them into the
-    corner where only give-back can repair them."""
+class BTreeMergeRepairTests(TempDirCase):
+    """The repair of the minimum-fill rule: a non-root page that is
+    below a quarter full while a direct sibling could hold its whole
+    content violates the rule; put and delete merge it - or the sibling
+    that only became able to absorb it - away. An empty internal page
+    that no sibling can absorb borrows one separator entry back. Every
+    hand-built tree below is fully compliant to start with; a single
+    delete drives it into the corner where only these repairs can fix
+    it."""
 
-    # page 512: usable 500, K_FILL 8, quarter 125, half 250.
-    # A leaf entry with an empty key and an empty value is 8 bytes.
+    # page 512: usable 500, quarter 125. A leaf entry with a 1-byte key
+    # and an empty value is 9 bytes; an internal entry with a 1-byte key
+    # is 9 bytes; an entry with a 121-byte key is 129 bytes.
 
-    def test_give_leaf(self):
-        # Left leaf: 10 entries - one empty key (8 B), eight 1-byte keys
-        # (9 B each) and one 54 B entry -> 134 B used: compliant (a
-        # quarter full) although it holds more than K_FILL entries.
-        # Right leaf: 4 tiny entries (36 B), exempt by count. Deleting
-        # the 54 B entry leaves 9 entries / 80 B: violating. Merging
-        # would give 13 entries / 116 B - still violating - and the
-        # right leaf can only spare entries down to one, so the left
-        # leaf can neither merge nor borrow its way out: it must give
-        # boundary entries back to the right leaf.
+    def test_leaf_below_quarter_merges(self):
+        # L: 227 B used (a 209 B entry + two 9 B entries), R: 300 B:
+        # both acceptable. L + R = 527 > 500, so neither could absorb
+        # the other. Deleting L's 209 B entry leaves L with 18 B - below
+        # the quarter - and now L + R = 318 <= 500: L violates and must
+        # merge into R; the root collapses to a single leaf.
         from minidb.btree import _Page, TYPE_LEAF, TYPE_INTERNAL
         p = self.make_pager(page_size=512, cache_pages=8)
         root = p.allocate()
@@ -525,100 +558,221 @@ class BTreeGiveBackTests(TempDirCase):
         def tiny(k):
             return ((len(k), None, None, k), (0, None, b""))
 
-        lkeys = [b""] + [bytes([0x10 + i]) for i in range(8)] + [bytes([0x18])]
-        lents = [tiny(k) for k in lkeys[:9]]
-        lents.append(((1, None, None, lkeys[9]), (45, None, b"v" * 45)))
-        rkeys = [bytes([0x50 + i]) for i in range(4)]
-        rents = [tiny(k) for k in rkeys]
+        k1 = bytes([0x10])
+        lents = [((1, None, None, k1), (200, None, b"v" * 200)),
+                 tiny(bytes([0x11])), tiny(bytes([0x12]))]
+        rkeys = [bytes([0x40]), bytes([0x41])]
+        rents = [((1, None, None, rkeys[0]), (200, None, b"w" * 200)),
+                 ((1, None, None, rkeys[1]), (82, None, b"x" * 82))]
         t._write(left, _Page(TYPE_LEAF, lents, nxt=right, prev=0))
         t._write(right, _Page(TYPE_LEAF, rents, nxt=0, prev=left))
         t._write(root, _Page(TYPE_INTERNAL,
-                             [((len(rkeys[0]), None, None, rkeys[0]), right)],
+                             [((1, None, None, rkeys[0]), right)],
                              child0=left))
-        ref = {k: b"" for k in lkeys[:9]}
-        ref[lkeys[9]] = b"v" * 45
-        for k in rkeys:
-            ref[k] = b""
+        ref = {k1: b"v" * 200, bytes([0x11]): b"", bytes([0x12]): b""}
+        ref[rkeys[0]] = b"w" * 200
+        ref[rkeys[1]] = b"x" * 82
+        self.assertEqual(t._read(left).used, 227)
+        self.assertEqual(t._read(right).used, 300)
         t.check()
         self.assertEqual(list(t.scan()), sorted(ref.items()))
-        t.delete(lkeys[9])
-        del ref[lkeys[9]]
+        t.delete(k1)
+        del ref[k1]
         t.check()
         self.assertEqual(list(t.scan()), sorted(ref.items()))
         self.assertEqual(list(t.scan(reverse=True)),
                          sorted(ref.items(), reverse=True))
-        lp = t._read(left)
-        self.assertLessEqual(lp.count, t._kfill,
-                             "give-back did not repair the left leaf")
-        self.assertEqual(lp.count, t._kfill)
-        rp = t._read(right)
-        self.assertEqual(rp.count, 5)
+        # the leaves merged and the root collapsed to a single leaf
+        self.assertEqual(t.pages(), [root])
+        pg = t._read(root)
+        self.assertEqual(pg.type, TYPE_LEAF)
+        self.assertEqual(pg.count, 4)
+        self.assertEqual(pg.used, 318)
         for k, v in ref.items():
             self.assertEqual(t.get(k), v)
 
-    def test_give_internal(self):
-        # root -> I2 (left, 2 entries, exempt by count) and I1 (right,
-        # 10 entries / 125 B: compliant although above K_FILL entries).
-        # I1's last entry is a 44 B separator. Deleting the single key
-        # under that separator empties its leaf; the leaf merge removes
-        # the 44 B separator, leaving I1 with 9 entries / 81 B -
-        # violating. Merging I1 with I2 would give 11 entries / 99 B -
-        # still violating; I2 holds a single entry, so it cannot spare
-        # anything for a borrow. I1 must give a separator entry back.
+    def test_sibling_violation_merged(self):
+        # A: 36 B (four tiny entries), B: 470 B. A + B = 506 > 500, so
+        # the tiny A is compliant although it is below the quarter: no
+        # sibling could hold its content. Deleting B's 250 B entry
+        # leaves B with 220 B - still acceptable - but now
+        # A + B = 256 <= 500: A violates the rule through no fault of
+        # its own. The repair must look at the siblings of the page the
+        # delete touched: A merges into B, the root collapses.
         from minidb.btree import _Page, TYPE_LEAF, TYPE_INTERNAL
         p = self.make_pager(page_size=512, cache_pages=8)
         root = p.allocate()
-        i1 = p.allocate()
-        i2 = p.allocate()
-        p0 = p.allocate()   # leaf under I2, key 0x01
-        p1 = p.allocate()   # leaf under I2, key 0x02
-        l = [p.allocate() for _ in range(11)]  # L0..L10 under I1
-        big = b"Z" * 36
-        lkeys = [bytes([0x11 + i]) for i in range(10)]  # L0..L9 keys
+        a = p.allocate()
+        b = p.allocate()
         t = BTree(p, root)
 
         def tiny(k):
             return ((len(k), None, None, k), (0, None, b""))
 
-        # the leaf chain: P0 -> P1 -> L0 -> ... -> L10
-        chain = [p0, p1] + l
-        leaf_keys = [b"\x01", b"\x02"] + lkeys + [big]
-        for j, lf in enumerate(chain):
-            nxt = chain[j + 1] if j + 1 < len(chain) else 0
-            prev = chain[j - 1] if j > 0 else 0
-            t._write(lf, _Page(TYPE_LEAF, [tiny(leaf_keys[j])],
-                               nxt=nxt, prev=prev))
-        # I2: child0 = P0, entry (0x02, P1); covers (-inf, 0x11)
-        t._write(i2, _Page(TYPE_INTERNAL,
-                           [((1, None, None, b"\x02"), p1)],
-                           child0=p0))
-        # I1: child0 = L0 (0x11), entries (0x12, L1) .. (0x1a, L9),
-        # (big, L10); covers [0x11, +inf)
-        i1_entries = [((len(lkeys[j]), None, None, lkeys[j]), l[j])
-                      for j in range(1, 10)]
-        i1_entries.append(((len(big), None, None, big), l[10]))
-        t._write(i1, _Page(TYPE_INTERNAL, i1_entries, child0=l[0]))
-        # root: child0 = I2, entry (0x11 = I1's min key, I1)
+        akeys = [bytes([0x01 + i]) for i in range(4)]
+        aents = [tiny(k) for k in akeys]
+        k1 = bytes([0x40]) + bytes(range(120))   # 121 bytes
+        k2 = bytes([0x41]) + bytes(range(120))   # 121 bytes
+        k3 = bytes([0x90])
+        bents = [((121, None, None, k1), (121, None, b"v" * 121)),  # 250 B
+                 ((121, None, None, k2), (82, None, b"w" * 82)),    # 211 B
+                 tiny(k3)]                                          # 9 B
+        t._write(a, _Page(TYPE_LEAF, aents, nxt=b, prev=0))
+        t._write(b, _Page(TYPE_LEAF, bents, nxt=0, prev=a))
         t._write(root, _Page(TYPE_INTERNAL,
-                             [((1, None, None, lkeys[0]), i1)],
-                             child0=i2))
-        ref = {b"\x01": b"", b"\x02": b""}
-        for k in lkeys:
-            ref[k] = b""
-        ref[big] = b""
+                             [((121, None, None, k1), b)], child0=a))
+        ref = {k: b"" for k in akeys}
+        ref[k1] = b"v" * 121
+        ref[k2] = b"w" * 82
+        ref[k3] = b""
+        self.assertEqual(t._read(a).used, 36)
+        self.assertEqual(t._read(b).used, 470)
         t.check()
         self.assertEqual(list(t.scan()), sorted(ref.items()))
-        t.delete(big)
-        del ref[big]
+        t.delete(k1)
+        del ref[k1]
         t.check()
         self.assertEqual(list(t.scan()), sorted(ref.items()))
         self.assertEqual(list(t.scan(reverse=True)),
                          sorted(ref.items(), reverse=True))
+        # A merged into B (A was B's left sibling and survived), the
+        # root collapsed onto the merged leaf
+        self.assertEqual(t.pages(), [root])
+        pg = t._read(root)
+        self.assertEqual(pg.type, TYPE_LEAF)
+        self.assertEqual(pg.count, 6)
+        self.assertEqual(pg.used, 256)
+        for k, v in ref.items():
+            self.assertEqual(t.get(k), v)
+
+    def test_internal_page_merges(self):
+        # root -> I1 -> (LA1, LA2); root -> I2 -> (LL1, LL2, LL3).
+        # I1: 129 B used (one 121 B separator), I2: 258 B: both
+        # acceptable; I1 + I2 + root separator = 516 > 500, so neither
+        # could absorb the other. Deleting LA2's only key empties the
+        # leaf; the leaf merge consumes I1's only entry and leaves I1
+        # empty: an empty internal page merges into I2 (0 + 258 + 129 =
+        # 387 <= 500 fits), and the root collapses onto the merged
+        # page.
+        from minidb.btree import _Page, TYPE_LEAF, TYPE_INTERNAL
+        p = self.make_pager(page_size=512, cache_pages=8)
+        root = p.allocate()
+        i1 = p.allocate()
+        i2 = p.allocate()
+        la1 = p.allocate()
+        la2 = p.allocate()
+        ll = [p.allocate() for _ in range(3)]
+        t = BTree(p, root)
+
+        k_la1 = bytes([0x10]) + bytes(range(120))   # 121 bytes
+        k_la2 = bytes([0x40]) + bytes(range(120))    # 121 bytes
+        k_ll = [bytes([0x80 + i]) + bytes(range(120)) for i in range(3)]
+        t._write(la1, _Page(TYPE_LEAF,
+                            [((121, None, None, k_la1), (0, None, b""))],
+                            nxt=la2, prev=0))
+        t._write(la2, _Page(TYPE_LEAF,
+                            [((121, None, None, k_la2), (0, None, b""))],
+                            nxt=ll[0], prev=la1))
+        for i in range(3):
+            nxt = ll[i + 1] if i + 1 < 3 else 0
+            t._write(ll[i], _Page(TYPE_LEAF,
+                                  [((121, None, None, k_ll[i]),
+                                    (0, None, b""))],
+                                  nxt=nxt, prev=ll[i - 1] if i else la2))
+        # I1: child0 = LA1, entry (k_la2, LA2); covers (-inf, k_ll[0])
+        t._write(i1, _Page(TYPE_INTERNAL,
+                           [((121, None, None, k_la2), la2)], child0=la1))
+        # I2: child0 = LL1, entries (k_ll[1], LL2), (k_ll[2], LL3)
+        t._write(i2, _Page(TYPE_INTERNAL,
+                           [((121, None, None, k_ll[1]), ll[1]),
+                            ((121, None, None, k_ll[2]), ll[2])],
+                           child0=ll[0]))
+        # root: child0 = I1, entry (k_ll[0] = I2's min key, I2)
+        t._write(root, _Page(TYPE_INTERNAL,
+                             [((121, None, None, k_ll[0]), i2)],
+                             child0=i1))
+        ref = {k: b"" for k in [k_la1, k_la2] + k_ll}
+        self.assertEqual(t._read(i1).used, 129)
+        self.assertEqual(t._read(i2).used, 258)
+        t.check()
+        self.assertEqual(list(t.scan()), sorted(ref.items()))
+        t.delete(k_la2)
+        del ref[k_la2]
+        t.check()
+        self.assertEqual(list(t.scan()), sorted(ref.items()))
+        self.assertEqual(list(t.scan(reverse=True)),
+                         sorted(ref.items(), reverse=True))
+        # I1 merged into I2; the root collapsed onto the merged page
+        self.assertEqual(set(t.pages()), {root, la1, ll[0], ll[1], ll[2]})
+        rp = t._read(root)
+        self.assertEqual(rp.type, TYPE_INTERNAL)
+        self.assertEqual(rp.count, 3)
+        self.assertEqual(rp.child0, la1)
+        for k, v in ref.items():
+            self.assertEqual(t.get(k), v)
+
+    def test_empty_internal_borrows_one(self):
+        # root -> I1 -> (LA1, LA2); root -> I2 -> (LL1..LL4).
+        # I1: 129 B, I2: 387 B (three 129 B separators): both
+        # acceptable; I1 + I2 + root separator = 645 > 500. Deleting
+        # LA2's only key empties the leaf; the leaf merge consumes I1's
+        # only entry and I1 is left empty - but now no sibling can
+        # absorb it either (0 + 387 + 129 = 516 > 500): I1 borrows one
+        # separator entry from I2 and stays a valid internal page.
+        from minidb.btree import _Page, TYPE_LEAF, TYPE_INTERNAL
+        p = self.make_pager(page_size=512, cache_pages=8)
+        root = p.allocate()
+        i1 = p.allocate()
+        i2 = p.allocate()
+        la1 = p.allocate()
+        la2 = p.allocate()
+        ll = [p.allocate() for _ in range(4)]
+        t = BTree(p, root)
+
+        k_la1 = bytes([0x10]) + bytes(range(120))   # 121 bytes
+        k_la2 = bytes([0x40]) + bytes(range(120))    # 121 bytes
+        k_ll = [bytes([0x80 + i]) + bytes(range(120)) for i in range(4)]
+        t._write(la1, _Page(TYPE_LEAF,
+                            [((121, None, None, k_la1), (0, None, b""))],
+                            nxt=la2, prev=0))
+        t._write(la2, _Page(TYPE_LEAF,
+                            [((121, None, None, k_la2), (0, None, b""))],
+                            nxt=ll[0], prev=la1))
+        for i in range(4):
+            nxt = ll[i + 1] if i + 1 < 4 else 0
+            t._write(ll[i], _Page(TYPE_LEAF,
+                                  [((121, None, None, k_ll[i]),
+                                    (0, None, b""))],
+                                  nxt=nxt,
+                                  prev=ll[i - 1] if i else la2))
+        t._write(i1, _Page(TYPE_INTERNAL,
+                           [((121, None, None, k_la2), la2)], child0=la1))
+        t._write(i2, _Page(TYPE_INTERNAL,
+                           [((121, None, None, k_ll[1]), ll[1]),
+                            ((121, None, None, k_ll[2]), ll[2]),
+                            ((121, None, None, k_ll[3]), ll[3])],
+                           child0=ll[0]))
+        t._write(root, _Page(TYPE_INTERNAL,
+                             [((121, None, None, k_ll[0]), i2)],
+                             child0=i1))
+        ref = {k: b"" for k in [k_la1, k_la2] + k_ll}
+        self.assertEqual(t._read(i1).used, 129)
+        self.assertEqual(t._read(i2).used, 387)
+        t.check()
+        self.assertEqual(list(t.scan()), sorted(ref.items()))
+        t.delete(k_la2)
+        del ref[k_la2]
+        t.check()
+        self.assertEqual(list(t.scan()), sorted(ref.items()))
+        self.assertEqual(list(t.scan(reverse=True)),
+                         sorted(ref.items(), reverse=True))
+        # I1 borrowed one separator entry from I2 and stayed acceptable
         i1p = t._read(i1)
-        self.assertLessEqual(i1p.count, t._kfill,
-                             "give-back did not repair I1")
+        self.assertEqual(i1p.count, 1)
+        self.assertEqual(i1p.used, 129)
         i2p = t._read(i2)
-        self.assertEqual(i2p.count, 2)  # took I1's given entry
+        self.assertEqual(i2p.count, 2)
+        self.assertEqual(i2p.used, 258)
         for k, v in ref.items():
             self.assertEqual(t.get(k), v)
 
@@ -814,6 +968,222 @@ class BTreeCheckTests(TempDirCase):
             t.check()
 
 
+class BTreeFillRuleCheckTests(TempDirCase):
+    """check() and the minimum-fill rule: a non-root page that is below
+    a quarter full while a direct sibling could hold its whole content
+    violates the rule; a page below the quarter that no sibling could
+    hold is acceptable. Hand-built and damaged trees."""
+
+    # page 4096: usable 4084, quarter 1021. A leaf entry with a 1-byte
+    # key and an 11-byte value is 20 bytes: ten of them (200 B) are the
+    # "nearly empty leaf" that must fail check() when a sibling could
+    # hold them.
+
+    def _two_leaf_tree(self, a_entries, b_entries):
+        from minidb.btree import _Page
+        p = self.make_pager(page_size=4096, cache_pages=8)
+        root = p.allocate()
+        a = p.allocate()
+        b = p.allocate()
+        t = BTree(p, root)
+        t._write(a, _Page(TYPE_LEAF, a_entries, nxt=b, prev=0))
+        t._write(b, _Page(TYPE_LEAF, b_entries, nxt=0, prev=a))
+        first = b_entries[0][0]
+        t._write(root, _Page(TYPE_INTERNAL,
+                             [((first[0], None, None, first[3]), b)],
+                             child0=a))
+        return p, t, a, b
+
+    def test_check_raises_on_nearly_empty_leaf(self):
+        a = [((1, None, None, bytes([0x01 + i])), (11, None, b"v" * 11))
+             for i in range(10)]
+        b = [((1, None, None, bytes([0x20 + i])), (11, None, b"w" * 11))
+             for i in range(5)]
+        p, t, a_no, b_no = self._two_leaf_tree(a, b)
+        self.assertEqual(t._read(a_no).used, 200)
+        self.assertEqual(t._read(b_no).used, 100)
+        # 200 + 100 <= 4084: the sibling could hold the small page
+        with self.assertRaises(DatabaseError):
+            t.check()
+
+    def test_check_accepts_page_no_sibling_can_hold(self):
+        # the same nearly-empty leaf, but the sibling is 3900 B:
+        # 200 + 3900 > 4084, so no sibling could hold it and the rule
+        # accepts the small page
+        a = [((1, None, None, bytes([0x01 + i])), (11, None, b"v" * 11))
+             for i in range(10)]
+        b = [((1, None, None, bytes([0x20 + i])), (121, None, b"w" * 121))
+             for i in range(30)]
+        p, t, a_no, b_no = self._two_leaf_tree(a, b)
+        self.assertEqual(t._read(a_no).used, 200)
+        self.assertEqual(t._read(b_no).used, 3900)
+        t.check()  # must not raise
+
+    def test_check_raises_on_damaged_leaves(self):
+        # a real tree, damaged: every non-root leaf is rewritten to hold
+        # only its first entry. Every page is then below the quarter and
+        # its neighbours could hold it all.
+        p = self.make_pager(page_size=512, cache_pages=16)
+        t = BTree.create(p)
+        rnd = random.Random(53)
+        keys = [bytes(rnd.getrandbits(8) for _ in range(16))
+                for _ in range(300)]
+        for k in keys:
+            t.put(k, b"v" * 20)
+        t.check()
+        leaves = [lf for lf in all_leaves(t) if lf != t.root]
+        self.assertGreater(len(leaves), 1)
+        for lf in leaves:
+            page = t._read(lf)
+            page.entries = page.entries[:1]
+            page.count = 1
+            t._write(lf, page)
+        with self.assertRaises(DatabaseError):
+            t.check()
+
+    def test_check_raises_on_nearly_empty_internal(self):
+        # an internal page with one 1-byte separator (9 B used) whose
+        # sibling could hold it all; the leaves are a quarter full or
+        # more, so only the internal pages violate
+        from minidb.btree import _Page
+        p = self.make_pager(page_size=512, cache_pages=8)
+        root = p.allocate()
+        i1 = p.allocate()
+        i2 = p.allocate()
+        lv = [p.allocate() for _ in range(4)]
+        t = BTree(p, root)
+
+        def leaf_page(k):
+            return _Page(TYPE_LEAF,
+                         [((1, None, None, k), (120, None, b"v" * 120))])
+
+        for i, k in enumerate([bytes([0x01]), bytes([0x02]),
+                               bytes([0x40]), bytes([0x41])]):
+            pg = leaf_page(k)
+            pg.nxt = lv[i + 1] if i + 1 < 4 else 0
+            pg.prev = lv[i - 1] if i else 0
+            t._write(lv[i], pg)
+        t._write(i1, _Page(TYPE_INTERNAL,
+                           [((1, None, None, bytes([0x02])), lv[1])],
+                           child0=lv[0]))
+        t._write(i2, _Page(TYPE_INTERNAL,
+                           [((1, None, None, bytes([0x41])), lv[3])],
+                           child0=lv[2]))
+        t._write(root, _Page(TYPE_INTERNAL,
+                             [((1, None, None, bytes([0x40])), i2)],
+                             child0=i1))
+        self.assertEqual(t._read(i1).used, 9)
+        self.assertEqual(t._read(i2).used, 9)
+        # 9 + 9 + 9 <= 500: the sibling could hold the small page
+        with self.assertRaises(DatabaseError):
+            t.check()
+
+
+class BTreeReadBudgetTests(TempDirCase):
+    """put and delete never search the tree: one operation reads about
+    as many pages as the tree is high plus the direct neighbours on each
+    level plus the overflow pages it compares against - well under 100
+    even with long mixed-length keys on a small cache. (An early version
+    re-read whole overflow chains on every comparison and searched the
+    tree for stale descent links; both showed up as thousands of reads
+    per operation.)"""
+
+    def test_mixed_length_keys_reads_per_op(self):
+        p = self.make_pager(page_size=512, cache_pages=8)
+        t = BTree.create(p)
+        rnd = random.Random(61)
+        ref = {}
+        keys = []
+        for _ in range(600):
+            kl = rnd.choice([12, 20, 60, 121, 122, 300, 612])
+            k = bytes(rnd.getrandbits(8) for _ in range(kl))
+            v = bytes(rnd.getrandbits(8)
+                      for _ in range(rnd.choice([0, 20, 100])))
+            t.put(k, v)
+            ref[k] = v
+            keys.append(k)
+        self.assertGreater(tree_height(t), 1)
+        worst = 0
+        for k in keys:
+            before = p.stats["reads"]
+            self.assertTrue(t.delete(k))
+            del ref[k]
+            worst = max(worst, p.stats["reads"] - before)
+        self.assertLess(worst, 100, "worst delete read %d pages" % worst)
+        self.assertEqual(fill_violations(t), [])
+        # puts (new keys and replaces) and missing deletes stay bounded
+        worst = 0
+        for k in keys[:200]:
+            before = p.stats["reads"]
+            t.put(k, b"new" * 10)
+            ref[k] = b"new" * 10
+            worst = max(worst, p.stats["reads"] - before)
+            before = p.stats["reads"]
+            t.put(k, b"z")
+            ref[k] = b"z"
+            worst = max(worst, p.stats["reads"] - before)
+            before = p.stats["reads"]
+            self.assertFalse(t.delete(k + b"\xff" * 50))
+            worst = max(worst, p.stats["reads"] - before)
+        self.assertLess(worst, 100, "worst put read %d pages" % worst)
+        self.assertEqual(list(t.scan()), sorted(ref.items()))
+        t.check()
+
+    def test_shared_prefix_chains_reads_per_op(self):
+        # 512-byte pages: keys over 121 bytes live on overflow chains,
+        # all keys share a 64-byte start, so comparing two overflow keys
+        # reads full chains - and a 5000-byte value chain (10 pages) is
+        # longer than the 8-page cache. Nothing may be re-read per
+        # comparison, and no operation may walk the tree.
+        p = self.make_pager(page_size=512, cache_pages=8)
+        t = BTree.create(p)
+        rnd = random.Random(67)
+        prefix = bytes((i * 37 + 11) & 0xFF for i in range(64))
+        keys = []
+        for _ in range(120):
+            k = prefix + bytes(rnd.getrandbits(8) for _ in range(600))
+            v = bytes(rnd.getrandbits(8) for _ in range(5000))
+            t.put(k, v)
+            keys.append(k)
+        worst = 0
+        for k in keys:
+            before = p.stats["reads"]
+            self.assertTrue(t.delete(k))
+            worst = max(worst, p.stats["reads"] - before)
+        self.assertLess(worst, 100,
+                        "worst delete read %d pages" % worst)
+        self.assertEqual(list(t.scan()), [])
+        t.check()
+
+    def test_1500_deletes_reads_per_op(self):
+        # the scale at which the old whole-tree search showed up: about
+        # one delete in 1500 read ~1800 pages of a few-level-high tree
+        p = self.make_pager(page_size=512, cache_pages=8)
+        t = BTree.create(p)
+        rnd = random.Random(71)
+        keys = []
+        for _ in range(1500):
+            kl = rnd.choice([12, 20, 60, 121, 122, 300, 612])
+            k = bytes(rnd.getrandbits(8) for _ in range(kl))
+            v = bytes(rnd.getrandbits(8)
+                      for _ in range(rnd.choice([0, 20, 100])))
+            t.put(k, v)
+            keys.append(k)
+        rnd.shuffle(keys)
+        worst = 0
+        worst_at = -1
+        for i, k in enumerate(keys):
+            before = p.stats["reads"]
+            self.assertTrue(t.delete(k))
+            r = p.stats["reads"] - before
+            if r > worst:
+                worst, worst_at = r, i
+        self.assertLess(worst, 100,
+                        "delete %d read %d pages" % (worst_at, worst))
+        t.check()
+        self.assertEqual(fill_violations(t), [])
+
+
 class BTreeSpeedTests(TempDirCase):
     def test_100k_puts_under_30s(self):
         p = self.make_pager(page_size=4096, cache_pages=256)
@@ -831,6 +1201,27 @@ class BTreeSpeedTests(TempDirCase):
         # sanity: the tree really holds them
         self.assertEqual(t.get(keys[12345]), val)
         self.assertEqual(t.get(keys[99999]), val)
+        t.check()
+
+    def test_95k_deletes_under_30s(self):
+        p = self.make_pager(page_size=4096, cache_pages=256)
+        t = BTree.create(p)
+        rnd = random.Random(44)
+        keys = [bytes(rnd.getrandbits(8) for _ in range(16))
+                for _ in range(100_000)]
+        val = bytes(rnd.getrandbits(8) for _ in range(50))
+        for k in keys:
+            t.put(k, val)
+        rnd.shuffle(keys)
+        start = time.time()
+        for k in keys[:95_000]:
+            self.assertTrue(t.delete(k))
+        elapsed = time.time() - start
+        self.assertLess(elapsed, 30.0,
+                        "95k deletes took %.1fs" % elapsed)
+        # the tree shrinks, stays correct and keeps its fill rule
+        self.assertEqual(len(list(t.scan())), 5_000)
+        self.assertEqual(fill_violations(t), [])
         t.check()
 
 

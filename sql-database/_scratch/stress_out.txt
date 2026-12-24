@@ -1,0 +1,18 @@
+seed group 0 ok
+seed group 1 ok
+Traceback (most recent call last):
+  File "S:\AI\projects\qwen-systems\sql-database\_scratch\stress.py", line 81, in <module>
+    main()
+  File "S:\AI\projects\qwen-systems\sql-database\_scratch\stress.py", line 67, in main
+    run_seed(seed + 100, 512, 8, 500, [12, 20, 60, 121, 122, 300, 612],
+  File "S:\AI\projects\qwen-systems\sql-database\_scratch\stress.py", line 43, in run_seed
+    t.put(k, v)
+  File "S:\AI\projects\qwen-systems\sql-database\minidb\btree.py", line 539, in put
+    self._insert(self._root, key, kenc, venc)
+  File "S:\AI\projects\qwen-systems\sql-database\minidb\btree.py", line 761, in _insert
+    self._repair_child_split(page_no, pos, new_child, path)
+  File "S:\AI\projects\qwen-systems\sql-database\minidb\btree.py", line 786, in _repair_child_split
+    self._repair_level(chain, len(chain) - 1)
+  File "S:\AI\projects\qwen-systems\sql-database\minidb\btree.py", line 1027, in _repair_level
+    raise DatabaseError(
+minidb.DatabaseError: internal error: page 24 is not a child of page 24
