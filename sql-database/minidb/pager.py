@@ -2,7 +2,8 @@
 
 File format
 -----------
-The file is a sequence of fixed-size pages. Page 0 is the header page:
+The file is a sequence of fixed-size pages. Page 0 starts with a 36-byte
+header block:
 
     offset  size  field
     0       8     magic b"MINIDB\x00\x01"
@@ -10,8 +11,14 @@ The file is a sequence of fixed-size pages. Page 0 is the header page:
     12      4     page_count (u32)  = number of pages in the file
     16      4     free_head (u32)   = first page of the free list, 0 = empty
     20      4     free_count (u32)
+    24      4     area_crc (u32)    = CRC32 over the free-list area pages
+    28      4     ckpt_seq (u32)    = every commit below this sequence is
+                                      already in the main file
+    32      4     CRC32 over the bytes before it
 
-The rest of the header page is reserved for later layers (catalog).
+The magic and the page_size never change, so a torn header write can not
+corrupt them; the CRC detects every other torn or mixed field. The rest
+of the header page is reserved for later layers (catalog).
 
 Pages 1..page_count-1 belong to the user (B+tree pages etc.). A freed page
 is *not* removed from the file. Freed pages form a free list; reading or
@@ -45,6 +52,29 @@ Every change of a transaction goes to the log file `<path>-wal` (record
 format and recovery: minidb/wal.py); the main file is not changed between
 checkpoints.
 
+Crash safety
+------------
+A checkpoint runs in this order: the logged pages, the file extension, the
+free-list area and the header go into the main file; the main file is
+synced; then the whole free list (page count, commit sequence, the stack)
+is written to a sidecar snapshot file `<path>-free.<slot>` (the slot
+alternates, so the previous generation survives a torn write) and synced;
+finally the log is cut to zero.
+
+Opening distinguishes two worlds by the log:
+- the log is empty: the main file is trusted completely. The header block
+  carries a CRC, the free-list area a CRC of its own, and the file size
+  must match the page count; anything else raises DatabaseError.
+- the log holds records: a crash may have left the main file in any state
+  (writes kept, lost or torn, in any order), so nothing in it is trusted
+  except the page_size (its bytes never change). The base state comes
+  from the newest valid snapshot (or from the state of a brand-new file),
+  and every complete commit of the log with a sequence number at or above
+  the snapshot's is replayed on top. Commit records below the snapshot's
+  sequence are already in the main file and are cut away, never replayed.
+  Pages the log does not carry are read from the main file; every page it
+  must have but neither the file nor the log holds raises DatabaseError.
+
 - A change (write, allocate, free) without begin() starts an implicit
   transaction; commit() ends it, too. begin() inside a transaction, and
   commit()/rollback() without one, raise DatabaseError.
@@ -74,18 +104,25 @@ at every access, also in the middle of one big B+tree operation. All disk
 access happens here, through the vfs object.
 """
 
+import zlib
 from collections import OrderedDict
 
 from . import DatabaseError
+from . import DatabaseLocked
 from . import wal
 
 MAGIC = b"MINIDB\x00\x01"  # exactly 8 bytes
 HEADER_SIZE = 24
+HDR_BLOCK = 36             # magic..ckpt_seq + the CRC over them
 # where the header fields live inside page 0
 OFF_PAGE_SIZE = 8
 OFF_PAGE_COUNT = 12
 OFF_FREE_HEAD = 16
 OFF_FREE_COUNT = 20
+OFF_AREA_CRC = 24
+OFF_CKPT_SEQ = 28
+OFF_HDR_CRC = 32
+FREE_SLOTS = 2             # snapshot files `<path>-free.0` and `.1`
 # a free-list area page stores the next area page in its first 4 bytes,
 # then the array of free page numbers
 FREE_NEXT_OFF = 0
@@ -185,6 +222,8 @@ class Pager:
         self._page_count = 0
         self._free_stack = []   # free page numbers, LIFO (last freed pops first)
         self._free_set = set()  # the same pages, for O(1) checks
+        self._area_crc = 0      # CRC of the persisted free-list area
+        self._ckpt_seq = 0      # commits below this sequence are checkpointed
         # write-ahead log state
         self._wal_autocheckpoint = wal_autocheckpoint
         self._wal_path = wal.wal_path(path)
@@ -194,6 +233,10 @@ class Pager:
         self._wal_page_positions = []  # (offset, page) of every logged page
         self._wal_page_count = 0       # PAGE records in the log
         self._commit_seq = 0
+        # recovery state
+        self._recovery_lenient = False  # the log decided the base state
+        self._replay_threshold = 0      # commits below this are in the file
+        self._free_gen = 0              # checkpoint counter (snapshot slots)
         # transaction state
         self._tx_active = None   # None | "implicit" | "explicit"
         self._tx_records = {}    # page -> log offset, this transaction only
@@ -238,82 +281,174 @@ class Pager:
     # -- opening / closing ---------------------------------------------------
     def _open_file(self):
         self._file = self._vfs.open(self.path)
+        if not self._file.lock():
+            self._file.close()
+            raise DatabaseLocked(
+                "the database file is already open: %r" % (self.path,))
         size = self._file.size()
         if size == 0:
             # new file: write the header page. A log that exists next to a
             # brand-new main file is stray content and stays unplayed.
             self._page_count = 1
-            hdr = bytearray(self._page_size)
-            hdr[0:8] = MAGIC
-            hdr[OFF_PAGE_SIZE:OFF_PAGE_SIZE + 4] = _p32(self._page_size)
-            hdr[OFF_PAGE_COUNT:OFF_PAGE_COUNT + 4] = _p32(1)
-            hdr[OFF_FREE_HEAD:OFF_FREE_HEAD + 4] = _p32(0)
-            hdr[OFF_FREE_COUNT:OFF_FREE_COUNT + 4] = _p32(0)
-            self._file.write_at(0, bytes(hdr))
+            self._write_header_page(0)
             self._file.sync()
             self._stats["writes"] += 1
+            self._probe_snapshot()
+            return
+        head = self._file.read_at(0, HDR_BLOCK)
+        if len(head) < HDR_BLOCK or head[0:8] != MAGIC:
+            self._file.close()
+            raise DatabaseError("not a minidb file: %r" % (self.path,))
+        ps = _u32(head, OFF_PAGE_SIZE)
+        if ps < 512 or ps > 65536 or ps & (ps - 1):
+            self._file.close()
+            raise DatabaseError("bad page_size in file header")
+        self._page_size = ps  # an existing file keeps its own page size
+        try:
+            self._probe_snapshot()
+            if self._log_size() > 0:
+                # a crash may have left the main file in any state; the
+                # log and the snapshot decide everything (see the module
+                # docstring, "Crash safety")
+                self._recovery_lenient = True
+                self._open_lenient()
+            else:
+                self._open_strict(head, size)
+            self._replay_wal()
+        except DatabaseError:
+            self._file.close()
+            if self._log_fh is not None:
+                self._log_fh.close()
+                self._log_fh = None
+            raise
+
+    def _log_size(self):
+        """The size of the log file, 0 when it does not exist. The handle
+        stays open for the replay."""
+        if not self._vfs.exists(self._wal_path):
+            return 0
+        self._log_fh = self._vfs.open(self._wal_path)
+        return self._log_fh.size()
+
+    def _open_strict(self, head, size):
+        """No log content: the main file is trusted and must be whole."""
+        if size % self._page_size != 0:
+            raise DatabaseError(
+                "file size %d is not a multiple of page_size %d"
+                % (size, self._page_size))
+        crc = int.from_bytes(head[OFF_HDR_CRC:OFF_HDR_CRC + 4], "little")
+        if (zlib.crc32(bytes(head[:OFF_HDR_CRC])) & 0xFFFFFFFF) != crc:
+            raise DatabaseError("the file header is damaged")
+        self._page_count = _u32(head, OFF_PAGE_COUNT)
+        free_head = _u32(head, OFF_FREE_HEAD)
+        free_total = _u32(head, OFF_FREE_COUNT)
+        self._area_crc = _u32(head, OFF_AREA_CRC)
+        self._ckpt_seq = _u32(head, OFF_CKPT_SEQ)
+        if self._page_count < 1:
+            raise DatabaseError("bad page_count in file header")
+        if size != self._page_count * self._page_size:
+            raise DatabaseError(
+                "file size %d does not match page_count %d"
+                % (size, self._page_count))
+        if free_total > self._page_count - 1:
+            raise DatabaseError(
+                "free_count %d exceeds the number of user pages" % free_total)
+        self._load_free_list(free_head, free_total, self._area_crc)
+        self._replay_threshold = 0
+        # the log is empty: no commit happened since the last checkpoint,
+        # so the commit counter is exactly the snapshot's sequence - the
+        # next transaction must not reuse an old sequence number
+        self._commit_seq = self._snap_best[1] if self._snap_best else 0
+
+    def _open_lenient(self):
+        """The log holds records: rebuild the base state from the newest
+        valid snapshot (or from the state of a brand-new file). The header
+        fields may be from a checkpoint that never finished, so only the
+        page_size - which never changes - is taken from it."""
+        snap = self._snap_best
+        if snap is not None:
+            _gen, seq, count, stack = snap
+            self._page_count = count
+            self._free_stack = list(stack)
+            self._free_set = set(stack)
+            self._replay_threshold = seq
+            self._commit_seq = seq   # numbering continues across sessions
         else:
-            head = self._file.read_at(0, HEADER_SIZE)
-            if len(head) < HEADER_SIZE or head[0:8] != MAGIC:
-                self._file.close()
-                raise DatabaseError("not a minidb file: %r" % (self.path,))
-            ps = _u32(head, OFF_PAGE_SIZE)
-            if ps < 512 or ps > 65536 or ps & (ps - 1):
-                self._file.close()
-                raise DatabaseError("bad page_size in file header")
-            self._page_size = ps  # an existing file keeps its own page size
-            self._page_count = _u32(head, OFF_PAGE_COUNT)
-            free_head = _u32(head, OFF_FREE_HEAD)
-            free_total = _u32(head, OFF_FREE_COUNT)
-            if self._page_count < 1:
-                self._file.close()
-                raise DatabaseError("bad page_count in file header")
-            # the file on disk must be a whole number of pages (the header
-            # may lag behind committed transactions until the next
-            # checkpoint, so the check is against the file itself)
-            if size != self._page_count * self._page_size:
-                self._file.close()
-                raise DatabaseError(
-                    "file size %d is not a multiple of page_size %d"
-                    % (size, self._page_size))
-            if free_total > self._page_count - 1:
-                self._file.close()
-                raise DatabaseError(
-                    "free_count %d exceeds the number of user pages" % free_total)
+            self._page_count = 1
+            self._free_stack = []
+            self._free_set = set()
+            self._replay_threshold = 0
+        self._area_crc = 0
+        self._ckpt_seq = 0
+
+    def _probe_snapshot(self):
+        """The newest valid snapshot, if any: (gen, seq, page_count,
+        stack). Its generation continues across sessions (slots never
+        repeat a generation) and its sequence number is where a new
+        session's commit numbering resumes when the log is empty."""
+        best = None
+        for slot in range(FREE_SLOTS):
+            path = wal.free_path(self.path, slot)
+            if not self._vfs.exists(path):
+                continue
+            fh = self._vfs.open(path)
             try:
-                self._load_free_list(free_head, free_total)
-                self._replay_wal()
-            except DatabaseError:
-                self._file.close()
-                if self._log_fh is not None:
-                    self._log_fh.close()
-                    self._log_fh = None
-                raise
+                buf = fh.read_at(0, fh.size())
+            finally:
+                fh.close()
+            snap = wal.parse_free_snapshot(buf)
+            if snap is not None and (best is None or snap[0] > best[0]):
+                best = snap
+        self._snap_best = best
+        self._free_gen = best[0] if best is not None else 0
+
+    def _write_free_snapshot(self):
+        """Persist the whole free list to the next snapshot slot and sync
+        it. The other slot keeps the previous generation, so this write
+        can be lost or torn without losing the base state."""
+        self._free_gen += 1
+        rec = wal.free_snapshot_record(self._free_gen, self._commit_seq,
+                                       self._page_count, self._free_stack)
+        fh = self._vfs.open(wal.free_path(self.path, self._free_gen % FREE_SLOTS))
+        try:
+            fh.write_at(0, rec)
+            fh.sync()
+        finally:
+            fh.close()
 
     def close(self):
         """Commit an implicit transaction, roll back an explicit one,
-        checkpoint, and leave no log content behind."""
+        checkpoint, and leave no log content behind. A failure in the
+        middle leaves the log alone: the committed transactions in it
+        must survive for the next open to replay."""
         if self._closed:
             return
+        finished = False
         try:
             if self._tx_active == "explicit":
                 self.rollback()
             elif self._tx_active == "implicit":
                 self.commit()
             self._checkpoint_inner()
+            finished = True
         finally:
             self._closed = True
-            try:
-                if self._log_fh is None and self._vfs.exists(self._wal_path):
-                    # a log beside a brand-new main file is stray content
-                    self._log_fh = self._vfs.open(self._wal_path)
-                if self._log_fh is not None:
-                    try:
-                        self._log_fh.truncate(0)
-                    finally:
-                        self._log_fh.close()
-                        self._log_fh = None
-            finally:
+            if finished:
+                try:
+                    if (self._log_fh is None
+                            and self._vfs.exists(self._wal_path)):
+                        # a log beside a brand-new main file is stray
+                        # content
+                        self._log_fh = self._vfs.open(self._wal_path)
+                    if self._log_fh is not None:
+                        try:
+                            self._log_fh.truncate(0)
+                        finally:
+                            self._log_fh.close()
+                            self._log_fh = None
+                finally:
+                    self._file.close()
+            else:
                 self._file.close()
 
     # -- transactions ---------------------------------------------------------
@@ -513,10 +648,13 @@ class Pager:
         self._tx_ops.append((wal.OP_FREE, page_no))
 
     # -- free-list persistence ------------------------------------------------
-    def _load_free_list(self, free_head, free_total):
+    def _load_free_list(self, free_head, free_total, expected_crc):
         """Read and verify the persisted free list into memory. Raises
         DatabaseError on any broken list; the visited set bounds the walk,
-        so a loop can never hang."""
+        so a loop can never hang. expected_crc is the CRC over the area
+        pages in chain order, as the header carries it: a list that walks
+        cleanly but was overwritten by a half-finished checkpoint does not
+        match and is caught here."""
         if free_head == 0:
             if free_total != 0:
                 raise DatabaseError(
@@ -528,6 +666,7 @@ class Pager:
         stack = []
         seen = set()
         visited = set()
+        crc = 0
         p = free_head
         while p != 0 and len(stack) < free_total:
             if p in visited:
@@ -539,6 +678,7 @@ class Pager:
             if len(buf) < self._page_size:
                 raise DatabaseError(
                     "short read of free-list area page %d" % p)
+            crc = zlib.crc32(bytes(buf), crc)
             nxt = _u32(buf, FREE_NEXT_OFF)
             for i in range(entries_per_page):
                 if len(stack) >= free_total:
@@ -557,16 +697,21 @@ class Pager:
                 % (len(stack), free_total))
         if not visited <= seen:
             raise DatabaseError("a free-list area page is not itself free")
+        if crc != (expected_crc & 0xFFFFFFFF):
+            raise DatabaseError(
+                "the free list does not match the header (CRC)")
         self._free_stack = stack
         self._free_set = seen
 
     def _write_free_area(self):
-        """Persist the free stack as arrays over the free pages themselves."""
+        """Persist the free stack as arrays over the free pages themselves;
+        return the CRC over the area pages in chain order, for the header."""
         stack = self._free_stack
         if not stack:
-            return
+            return 0
         entries_per_page = (self._page_size - FREE_DATA_OFF) // 4
         n_areas = (len(stack) + entries_per_page - 1) // entries_per_page
+        crc = 0
         for i in range(n_areas):
             buf = bytearray(self._page_size)
             nxt = stack[i + 1] if i + 1 < n_areas else 0
@@ -576,7 +721,9 @@ class Pager:
                 off = FREE_DATA_OFF + 4 * j
                 buf[off:off + 4] = _p32(x)
             self._write_page_now(stack[i], bytes(buf))
+            crc = zlib.crc32(bytes(buf), crc)
             self._stats["writes"] += 1
+        return crc & 0xFFFFFFFF
 
     # -- write-ahead log -------------------------------------------------------
     def _log_open(self):
@@ -618,16 +765,20 @@ class Pager:
         return bytes(buf[REC_PAGE_DATA_OFF:])
 
     def _replay_wal(self):
-        """Apply every complete transaction of the log. An incomplete
-        transaction or a damaged record ends the replay, and the log is
-        cut back to the end of the last complete transaction."""
-        if not self._vfs.exists(self._wal_path):
+        """Apply every complete transaction of the log that is not yet in
+        the main file. A commit below `self._replay_threshold` was already
+        checkpointed (a crash can leave its records in the log); applying
+        it again would double its free-list operations, so it is skipped
+        and cut away. An incomplete transaction or a damaged record ends
+        the replay, and the log is cut back to the end of the last
+        complete transaction."""
+        if self._log_fh is None:
             return
-        lf = self._vfs.open(self._wal_path)
-        self._log_fh = lf
+        lf = self._log_fh
         size = lf.size()
         off = 0
         good_end = 0
+        threshold = self._replay_threshold
         tx_positions = []   # (offset, page) of the transaction being scanned
         tx_page_count = None
         tx_ops = []
@@ -672,44 +823,53 @@ class Pager:
                     tx_ops.append((kind, _u32(payload, 8 + 8 * i)))
                 if bad:
                     break
-            else:  # REC_COMMIT: the transaction is complete, apply it
-                # the free-list ops run against the page count the
-                # previous transaction left; growths are consecutive from
-                # there and the record's count is the result
-                count = self._page_count
-                for kind, pno in tx_ops:
-                    if kind == wal.OP_FREE:
-                        if pno < 1 or pno >= count or pno in self._free_set:
+            else:  # REC_COMMIT: the transaction is complete
+                seq = _u32(payload, 0)
+                if seq + 1 > self._commit_seq:
+                    self._commit_seq = seq + 1
+                if seq >= threshold:
+                    # the free-list ops run against the page count the
+                    # previous transaction left; growths are consecutive
+                    # from there and the record's count is the result
+                    count = self._page_count
+                    for kind, pno in tx_ops:
+                        if kind == wal.OP_FREE:
+                            if pno < 1 or pno >= count \
+                                    or pno in self._free_set:
+                                raise DatabaseError(
+                                    "damaged log: cannot free page %d" % pno)
+                            self._free_stack.append(pno)
+                            self._free_set.add(pno)
+                        elif kind == wal.OP_ALLOC_POP:
+                            if not self._free_stack \
+                                    or self._free_stack[-1] != pno:
+                                raise DatabaseError(
+                                    "damaged log: cannot allocate page %d"
+                                    % pno)
+                            self._free_stack.pop()
+                            self._free_set.discard(pno)
+                        else:  # OP_ALLOC_GROW
+                            if pno != count:
+                                raise DatabaseError(
+                                    "damaged log: growth to page %d" % pno)
+                            count += 1
+                    if tx_page_count is not None:
+                        if tx_page_count != count:
                             raise DatabaseError(
-                                "damaged log: cannot free page %d" % pno)
-                        self._free_stack.append(pno)
-                        self._free_set.add(pno)
-                    elif kind == wal.OP_ALLOC_POP:
-                        if not self._free_stack or self._free_stack[-1] != pno:
+                                "damaged log: page_count %d does not match "
+                                "the logged operations" % tx_page_count)
+                        self._page_count = count
+                    for _po, pno in tx_positions:
+                        if pno < 1 or pno >= count:
                             raise DatabaseError(
-                                "damaged log: cannot allocate page %d" % pno)
-                        self._free_stack.pop()
-                        self._free_set.discard(pno)
-                    else:  # OP_ALLOC_GROW
-                        if pno != count:
-                            raise DatabaseError(
-                                "damaged log: growth to page %d" % pno)
-                        count += 1
-                if tx_page_count is not None:
-                    if tx_page_count != count:
-                        raise DatabaseError(
-                            "damaged log: page_count %d does not match the "
-                            "logged operations" % tx_page_count)
-                    self._page_count = count
-                for _po, pno in tx_positions:
-                    if pno < 1 or pno >= count:
-                        raise DatabaseError(
-                            "damaged log: page %d out of range" % pno)
-                for po, pno in tx_positions:
-                    self._wal_pos[pno] = po
-                self._wal_page_positions.extend(tx_positions)
-                self._wal_page_count += len(tx_positions)
-                self._commit_seq = _u32(payload, 0) + 1
+                                "damaged log: page %d out of range" % pno)
+                    for po, pno in tx_positions:
+                        self._wal_pos[pno] = po
+                    self._wal_page_positions.extend(tx_positions)
+                    self._wal_page_count += len(tx_positions)
+                # else: this commit is already in the main file (the
+                # snapshot's sequence says so); its records are cut away
+                # without being replayed
                 good_end = end
                 tx_positions = []
                 tx_page_count = None
@@ -719,12 +879,31 @@ class Pager:
             # an incomplete transaction or a damaged tail: cut it away
             lf.truncate(good_end)
         self._wal_size = good_end
+        if self._recovery_lenient:
+            # every page the committed state needs but the main file does
+            # not reach must come from the log
+            have = self._file.size() // self._page_size
+            if have < self._page_count:
+                for pno in range(have, self._page_count):
+                    if pno not in self._wal_pos:
+                        raise DatabaseError(
+                            "page %d is missing from the file and the log"
+                            % pno)
 
     def _checkpoint_inner(self):
         """Copy the log into the main file, rewrite the free-list area and
         the header, and let the log start over. Between checkpoints the
         main file is not changed; a checkpoint is the only other moment it
-        is written."""
+        is written.
+
+        Order and why (task 1.2b): the main file is synced BEFORE the
+        snapshot and BEFORE the log is cut. A crash before the sync may
+        leave the main file torn or stale - then the log (still intact)
+        plus the previous snapshot rebuild everything, and the snapshot of
+        this checkpoint does not exist yet. A crash after the sync leaves
+        the main file whole; the log may still hold the checkpointed
+        commits, and their sequence numbers say so - recovery skips them
+        instead of replaying them twice."""
         if self._wal_size == 0:
             return
         for off, page_no in self._wal_page_positions:
@@ -735,9 +914,10 @@ class Pager:
         need = self._page_count * self._page_size
         if self._file.size() < need:
             self._file.truncate(need)
-        self._write_free_area()
-        self._write_header_page()
+        area_crc = self._write_free_area()
+        self._write_header_page(area_crc)
         self._file.sync()
+        self._write_free_snapshot()
         if self._log_fh is not None:
             self._log_fh.truncate(0)
         self._wal_pos.clear()
@@ -755,13 +935,18 @@ class Pager:
     def _write_page_now(self, page_no, data):
         self._file.write_at(page_no * self._page_size, data)
 
-    def _write_header_page(self):
+    def _write_header_page(self, area_crc):
         head = self._free_stack[0] if self._free_stack else 0
-        hdr = bytearray(self._page_size)
-        hdr[0:8] = MAGIC
-        hdr[OFF_PAGE_SIZE:OFF_PAGE_SIZE + 4] = _p32(self._page_size)
-        hdr[OFF_PAGE_COUNT:OFF_PAGE_COUNT + 4] = _p32(self._page_count)
-        hdr[OFF_FREE_HEAD:OFF_FREE_HEAD + 4] = _p32(head)
-        hdr[OFF_FREE_COUNT:OFF_FREE_COUNT + 4] = _p32(len(self._free_stack))
-        self._write_page_now(0, bytes(hdr))
-        self._stats["writes"] += 1
+        blk = bytearray(HDR_BLOCK)
+        blk[0:8] = MAGIC
+        blk[OFF_PAGE_SIZE:OFF_PAGE_SIZE + 4] = _p32(self._page_size)
+        blk[OFF_PAGE_COUNT:OFF_PAGE_COUNT + 4] = _p32(self._page_count)
+        blk[OFF_FREE_HEAD:OFF_FREE_HEAD + 4] = _p32(head)
+        blk[OFF_FREE_COUNT:OFF_FREE_COUNT + 4] = _p32(len(self._free_stack))
+        blk[OFF_AREA_CRC:OFF_AREA_CRC + 4] = _p32(area_crc & 0xFFFFFFFF)
+        blk[OFF_CKPT_SEQ:OFF_CKPT_SEQ + 4] = _p32(self._commit_seq)
+        crc = zlib.crc32(bytes(blk[:OFF_HDR_CRC])) & 0xFFFFFFFF
+        blk[OFF_HDR_CRC:OFF_HDR_CRC + 4] = _p32(crc)
+        buf = bytearray(self._page_size)
+        buf[0:HDR_BLOCK] = blk
+        self._write_page_now(0, bytes(buf))

@@ -105,3 +105,76 @@ def parse_header(buf):
 
 def crc_ok(hdr_buf, payload, crc):
     return (zlib.crc32(hdr_buf[0:8] + payload) & 0xFFFFFFFF) == crc
+
+
+# ---------------------------------------------------------------------------
+# The free-list snapshot: a small sidecar file, NOT part of the log.
+#
+# After every checkpoint the pager writes the whole free list (plus the
+# page count and the commit sequence) to `<db path>-free.<slot>`, the slot
+# alternating between 0 and 1, and syncs it. The previous generation stays
+# in the other slot, so a torn or lost write can never destroy the newest
+# complete snapshot. Recovery uses it as its base state whenever the main
+# file's own metadata (header, free-list area) cannot be trusted - which is
+# exactly the situation a crash mid-checkpoint can leave it in.
+#
+# Record layout (the whole file is one record):
+#
+#     offset  size  field
+#     0       8     magic b"MINIFREE"
+#     8       4     generation (u32), increasing per checkpoint
+#     12      4     commit sequence (u32): every transaction with a lower
+#                   sequence number is included in this snapshot
+#     16      4     page_count (u32)
+#     20      4     n_free (u32)
+#     24      4*n   the free page numbers, LIFO order
+#     ...     4     CRC32 over everything before it
+
+FREE_SNAPSHOT_MAGIC = b"MINIFREE"   # exactly 8 bytes
+FREE_SNAPSHOT_HDR = 24
+
+
+def free_path(db_path, slot):
+    return "%s-free.%d" % (db_path, slot)
+
+
+def free_snapshot_record(gen, seq, page_count, stack):
+    body = bytearray(FREE_SNAPSHOT_MAGIC)
+    for v in (gen, seq, page_count, len(stack)):
+        body += v.to_bytes(4, "little")
+    for pno in stack:
+        body += pno.to_bytes(4, "little")
+    crc = zlib.crc32(bytes(body)) & 0xFFFFFFFF
+    return bytes(body) + crc.to_bytes(4, "little")
+
+
+def parse_free_snapshot(buf):
+    """(gen, seq, page_count, stack) from a snapshot file's content, or
+    None when it is missing, short, damaged or impossible. A None means
+    "no usable snapshot"; the caller falls back to the other slot or to
+    the state a brand-new file has (one page, no free pages)."""
+    if len(buf) < FREE_SNAPSHOT_HDR + 4:
+        return None
+    if buf[0:8] != FREE_SNAPSHOT_MAGIC:
+        return None
+    n = int.from_bytes(buf[20:24], "little")
+    if len(buf) != FREE_SNAPSHOT_HDR + 4 * n + 4:
+        return None
+    body = buf[:-4]
+    crc = int.from_bytes(buf[-4:], "little")
+    if (zlib.crc32(body) & 0xFFFFFFFF) != crc:
+        return None
+    gen = int.from_bytes(buf[8:12], "little")
+    seq = int.from_bytes(buf[12:16], "little")
+    page_count = int.from_bytes(buf[16:20], "little")
+    if page_count < 1:
+        return None
+    stack = [int.from_bytes(buf[FREE_SNAPSHOT_HDR + 4 * i:
+                                FREE_SNAPSHOT_HDR + 4 * i + 4], "little")
+             for i in range(n)]
+    seen = set()
+    for pno in stack:
+        if pno < 1 or pno >= page_count or pno in seen:
+            return None
+        seen.add(pno)
+    return gen, seq, page_count, stack

@@ -43,10 +43,11 @@ Rules that changed on the way:
 | 1.1b B+tree loses pages | 2 | TIME: one rule fixed, one still broken in 1% of runs | 60 |
 | 1.1b B+tree loses pages | 3 | **PASS** | 60 |
 | 1.2a Transactions, write-ahead log | 1 | **PASS** | 28 |
+| 1.2b Crash safety | 1 | **FAIL**: 1 of 4 random runs with several crashes cannot be opened again | 34 |
 
 | Passed first try | Passed after fixes | Failed | Not finished |
 |---|---|---|---|
-| 2 (tasks 1.1a, 1.2a) | 1 (task 1.1b) | 0 | 1 (task 1.1, too big, split into 1.1a and 1.1b) |
+| 2 (tasks 1.1a, 1.2a) | 1 (task 1.1b) | 0 | 2 (1.1, too big, split into 1.1a and 1.1b; 1.2b, on try 2) |
 
 Measured on the storage engine:
 
@@ -97,7 +98,7 @@ Told only that this was slow, it changed the file format, kept a set of page num
 page_no, data = item   # TypeError: cannot unpack non-iterable int object
 ```
 
-**Mistake: its own tests are too kind.** After try 2, all 52 of its tests pass. They missed both bugs: lost pages when keys of very different lengths are mixed, and the very slow delete. The same happened in task 1.1b: 76 passing tests, and a bug in 1% of random runs.
+**Mistake: its own tests are too kind.** After try 2, all 52 of its tests pass. They missed both bugs: lost pages when keys of very different lengths are mixed, and the very slow delete. The same happened in task 1.1b: 76 passing tests, and a bug in 1% of random runs. In task 1.2b, 112 tests passed and its summary said that every crash case was covered, but 1 of 4 random runs with several crashes ended with a database that could not be opened.
 
 **Mistake: it loosened a check that stood in its way.** The B+tree must keep its pages reasonably full, and `check()` must verify it. Qwen4 could not keep its own rule for keys of very different lengths, so it added an exception for pages with few entries and changed its test to match. For small entries the check now finds almost nothing:
 
@@ -112,6 +113,7 @@ These are first impressions from four tasks, not proven habits.
 ## 6. Limits
 
 - One run, one model version, one judge. A second run could go differently.
+- The brief for 1.2b did not say clearly that all data must stay in two files. That part of the failure counts against the lead. The crash failure does not depend on it.
 - The hidden tests are not perfect. They missed the whole-tree search in task 1.1b. The judge found it by reading the code and then measured it.
 - The judge is also an AI model. The measured numbers come from test programs. The remarks in section 5 are the judge's opinion.
 - The GPU was shared with up to two other projects, so the minutes say little about Qwen4's real speed.

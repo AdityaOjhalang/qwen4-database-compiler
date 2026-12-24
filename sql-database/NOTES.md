@@ -3,10 +3,13 @@
 ## Pager file format (`minidb/pager.py`)
 
 The file is a sequence of fixed-size pages (512..65536, power of two). Page 0
-is the header: magic `MINIDB\0\1` (8 B), page_size, page_count, free_head,
-free_count (u32 each). Pages 1..page_count-1 are user pages. All disk access
-goes through the vfs object; an LRU cache of at most `cache_pages` page
-images is the only place page contents live.
+starts with a 36-byte header block: magic `MINIDB\0\1` (8 B), page_size,
+page_count, free_head, free_count, area_crc, ckpt_seq (u32 each) and a CRC32
+over the bytes before it. magic and page_size never change, so a torn header
+write can not corrupt them; the CRC catches every other torn or mixed field.
+Pages 1..page_count-1 are user pages. All disk access goes through the vfs
+object; an LRU cache of at most `cache_pages` page images is the only place
+page contents live.
 
 Freed pages stay in the file and go on a free list, reused before the file
 grows. The list lives in memory as a LIFO stack of page numbers (free and
@@ -51,9 +54,14 @@ record -> newest committed record -> main file.
 Checkpoint (`checkpoint()`, automatically after a commit when the log
 holds at least `wal_autocheckpoint` pages - 0 = never - and at `close()`):
 copy every logged page into the main file, extend it to the committed
-page count, rewrite the free-list area and the header, sync, and let the
-log start over. This is what keeps the log from growing for ever with
-many small transactions.
+page count, rewrite the free-list area (with its CRC) and the header
+(with area_crc, ckpt_seq = the next commit sequence, and the block CRC),
+sync the main file, then write the free-list snapshot (below) and sync
+it, and finally cut the log to zero. This is what keeps the log from
+growing for ever with many small transactions. The order matters for
+crash safety: the main file is whole on disk before the snapshot exists,
+and the log still holds every checkpointed commit until the snapshot is
+safe.
 
 Opening replays the log: a transaction is applied only when its COMMIT
 record is intact; an incomplete transaction (records without a COMMIT) or
@@ -61,13 +69,72 @@ any damaged tail (bad CRC, short read, impossible length) ends the replay
 and is cut away, so recovery never hangs and never trusts a torn record.
 The free-list ops replay onto the base list with a running page count
 (growths are consecutive from there), which re-verifies every operation.
+A commit whose sequence is below the threshold is already in the main
+file and is cut away without being replayed.
 
-Crash-safety note for the next task (1.2b): in-place updates only ever
-touch records of the CURRENT transaction (unsynced until its commit), so
-a torn update can at worst invalidate uncommitted data - recovery
-discards it and keeps every earlier complete transaction. The CRC covers
-the payload, and every framing number is checked before the payload is
-trusted.
+## Crash safety (task 1.2b)
+
+Power-loss model: every write or truncate since the last sync of that
+file may be lost, kept, kept in part (torn) and in any order - during
+commit, checkpoint, close, recovery, anywhere. After a crash, opening
+gives exactly the state after the last completed commit (or, for a crash
+inside commit(), before or after that one - never a mix).
+
+Free-list snapshot: after every checkpoint sync, the whole free list
+(page count, commit sequence, the LIFO stack, CRC32) goes to the sidecar
+file `<path>-free.<slot>`, the slot alternating 0/1 per checkpoint
+(generation inside the record). The previous generation stays in the
+other slot, so a torn or lost write can never destroy the newest
+complete snapshot. The snapshot is the recovery base when the main
+file's own metadata cannot be trusted, and it carries the commit
+sequence, so commit numbering never restarts after a crash (a reused
+sequence number would make recovery skip live transactions).
+
+Two opening modes, decided by the log:
+- log empty (strict): the main file is trusted and must be whole - the
+  header block CRC, the area CRC over the free-list pages, the file size
+  matching page_count. Anything else raises DatabaseError (a cleanly
+  closed file has no log content, so a damaged main file is real
+  damage, not a crash).
+- log non-empty (lenient): a crash may have left the main file in any
+  state, so nothing in it is trusted except magic and page_size (both
+  write-invariant). The base state is the newest valid snapshot (or the
+  state of a brand-new file when there is none: one page, no free
+  pages), the threshold is the snapshot's commit sequence, and every
+  complete commit at or above it is replayed; older ones are already in
+  the main file and are cut away. Pages the log does not carry are read
+  from the main file; a page the committed state needs that neither the
+  file nor the log holds raises DatabaseError.
+
+Why every crash window is safe:
+- mid-commit: the COMMIT record is the commit point. Torn or lost
+  records mean the transaction is incomplete and is cut away; in-place
+  page updates only ever touch records of the CURRENT transaction, so a
+  torn update can at worst invalidate uncommitted data.
+- mid-checkpoint before the main sync: the main file may be torn or
+  stale, but the log still holds every checkpointed commit and the
+  snapshot still holds the previous generation. Recovery replays from
+  the snapshot, and the half-finished checkpoint's snapshot was never
+  written (it comes after the sync).
+- mid-checkpoint after the main sync: the main file is whole; the log
+  may still hold the checkpointed commits, and their sequence numbers
+  are below the snapshot's, so recovery skips them instead of replaying
+  them twice.
+- mid-recovery: the recovery cut is idempotent - a lost cut just means
+  the next open cuts again; the damaged tail was never trusted.
+- the snapshot write itself is the newest generation in one slot while
+  the other slot keeps the previous one; recovery takes the newest
+  valid generation, so a torn snapshot write loses nothing.
+
+Locking: `Pager.__init__` takes the exclusive vfs lock on the database
+file (sidecar `<path>.minidb.lock`, released when the owner closes or
+dies); a second open in this process or another raises
+`DatabaseLocked` (a `DatabaseError`).
+
+Bug fixed in the earlier layer: `close()` used to cut the log to zero
+even when committing or checkpointing had just failed, which could
+destroy committed transactions. It now only cuts the log after a clean
+finish; on failure the log is left alone for the next open to replay.
 
 ## B+tree file format (`minidb/btree.py`)
 
