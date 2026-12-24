@@ -74,6 +74,15 @@ def _alnum_run(sql, i):
     return i
 
 
+def _id_run(sql, i):
+    """End of the maximal identifier-character run starting at i: what
+    SQLite glues onto a bad number token ("1$a", "1\ufeff")."""
+    n = len(sql)
+    while i < n and _is_id_char(sql[i]):
+        i += 1
+    return i
+
+
 class _Tokenizer:
     def __init__(self, sql):
         self.sql = sql
@@ -94,7 +103,10 @@ class _Tokenizer:
         i = 0
         while i < n:
             c = sql[i]
-            if c in " \t\r\n\f":
+            if c in " \t\r\n\f\ufeff":
+                # SQLite skips a byte order mark wherever a token may
+                # start; glued to a word or number it is an identifier
+                # character instead (see _is_id_char and _number).
                 i += 1
                 continue
             if c == "-" and sql[i + 1:i + 2] == "-":
@@ -206,8 +218,9 @@ class _Tokenizer:
                     j += 1
                 else:
                     break
-            if not digits or (j < n and (sql[j].isalnum() or sql[j] == "_")):
-                self.error("unrecognized token", start, sql[start:_alnum_run(sql, j)])
+            if not digits or (j < n and _is_id_char(sql[j])):
+                self.error("unrecognized token", start,
+                           sql[start:_id_run(sql, j)])
             self.add(INT, int("".join(digits), 16), start, j)
             return j
         is_float = False
@@ -249,8 +262,9 @@ class _Tokenizer:
             else:
                 # "1e", "1e+", "1ex": the whole run is one bad token.
                 self.error("unrecognized token", start, sql[start:_alnum_run(sql, j + 1)])
-        if j < n and (sql[j].isalnum() or sql[j] == "_"):
-            self.error("unrecognized token", start, sql[start:_alnum_run(sql, j)])
+        if j < n and _is_id_char(sql[j]):
+            self.error("unrecognized token", start,
+                       sql[start:_id_run(sql, j)])
         text = sql[start:j]
         clean = text.replace("_", "")
         if is_float:

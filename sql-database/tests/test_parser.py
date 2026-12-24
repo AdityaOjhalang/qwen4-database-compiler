@@ -15,10 +15,11 @@ import unittest
 
 from minidb import SQLError
 from minidb.parser import (BlobLiteral, BoolLiteral, Between, BinaryOp,
-                           Case, Cast, Collate, ColumnRef, FloatLiteral,
-                           FuncCall, InList, IntegerLiteral, IsNull, Like,
-                           NullLiteral, Param, ResultItem, Select, StringLiteral,
-                           UnaryOp, parse, to_sql)
+                           Case, Cast, Collate, ColumnRef, Current,
+                           FloatLiteral, FuncCall, InList, IntegerLiteral,
+                           IsBool, IsNull, Like, NullLiteral, Param,
+                           ResultItem, Select, StringLiteral, UnaryOp,
+                           parse, to_sql)
 from minidb.tokenizer import (BLOB, EOF, FLOAT, INT, NAME, PARAM, PUNCT,
                               QNAME, STRING, tokenize)
 
@@ -226,6 +227,43 @@ class TestParseBasics(unittest.TestCase):
         e = self.expr("1 OR 0 AND 0")
         self.assertEqual((e.op, e.right.op), ("OR", "AND"))
 
+    def test_not_in_operand_positions(self):
+        # Prefix NOT is allowed wherever an expression may start.
+        e = self.expr("2 + NOT -1")
+        self.assertEqual((e.op, e.right.op), ("+", "NOT"))
+        e = self.expr("7 GLOB NOT NULL")
+        self.assertIsInstance(e, Like)
+        self.assertIsInstance(e.pattern, UnaryOp)
+        e = self.expr("0 IS NOT NOT TRUE")
+        self.assertEqual(e.op, "IS NOT")
+        self.assertIsInstance(e.right, UnaryOp)
+        e = self.expr("~NOT 1")
+        self.assertEqual((e.op, e.operand.op), ("~", "NOT"))
+        # The NOT operand reads at its own level: comparisons and the
+        # postfix forms go inside, AND/OR do not.
+        e = self.expr("NOT 1 IS NULL")
+        self.assertEqual((e.op, e.operand.op), ("NOT", "IS"))
+        e = self.expr("NOT 1 NOT NULL")
+        self.assertEqual((e.op, type(e.operand).__name__),
+                         ("NOT", "IsNull"))
+        e = self.expr("NOT 1 AND 0")
+        self.assertEqual(e.op, "AND")
+        # SQLite reads these the same way; the values agree:
+        # 2 + NOT -1 = 2, 3 & NOT 1 = 0, 7 GLOB NOT NULL = NULL.
+
+    def test_is_right_side_level(self):
+        # The right side of IS is read above the equality level, so
+        # tighter operators go inside (SQLite: 1 IS NOT NULL + 1 = 1,
+        # 7 IS TRUE * TRUE = 0, 3 IS TRUE AND 1 = 1).
+        e = self.expr("1 IS NOT NULL + 1")
+        self.assertEqual((e.op, e.right.op), ("IS NOT", "+"))
+        e = self.expr("7 IS TRUE * TRUE")
+        self.assertEqual((e.op, e.right.op), ("IS", "*"))
+        e = self.expr("3 IS TRUE AND 1")
+        self.assertEqual((e.op, type(e.left).__name__), ("AND", "IsBool"))
+        e = self.expr("2 IS DISTINCT FROM 1 * 2")
+        self.assertEqual((e.op, e.right.op), ("IS DISTINCT FROM", "*"))
+
     def test_infix_operators(self):
         e = self.expr("x BETWEEN 1 AND 2")
         self.assertIsInstance(e, Between)
@@ -255,7 +293,16 @@ class TestParseBasics(unittest.TestCase):
         e = self.expr("x IS DISTINCT FROM y")
         self.assertEqual(e.op, "IS DISTINCT FROM")
         e = self.expr("x IS TRUE")
-        self.assertEqual((e.op, e.right.value), ("IS", True))
+        self.assertIsInstance(e, IsBool)
+        self.assertEqual(e.form, "IS TRUE")
+        e = self.expr("x IS NOT FALSE")
+        self.assertEqual((type(e).__name__, e.form), ("IsBool", "IS NOT FALSE"))
+        # A bare TRUE/FALSE on the right makes a truth test; any other
+        # expression stays a comparison.
+        e = self.expr("x IS (TRUE)")
+        self.assertIsInstance(e, IsBool)
+        e = self.expr("x IS TRUE * TRUE")
+        self.assertEqual((type(e).__name__, e.op), ("BinaryOp", "IS"))
         e = self.expr("x ISNULL")
         self.assertIsInstance(e, IsNull)
         self.assertEqual(e.keyword, "ISNULL")
@@ -296,13 +343,60 @@ class TestParseBasics(unittest.TestCase):
         self.assertIsInstance(e, Cast)
         self.assertEqual(e.size_args, (4, 2))
         e = self.expr("CAST(1 AS \"INT\")")
-        self.assertEqual(e.type_parts, [("INT", True)])
+        self.assertEqual(e.type_parts, [("INT", True, False)])
+        # SQLite accepts an empty type name and string type names.
+        e = self.expr("CAST(1 AS)")
+        self.assertIsInstance(e, Cast)
+        self.assertEqual(e.type_parts, [])
+        self.assertEqual(to_sql(parse("SELECT CAST(1 AS)")),
+                         "SELECT CAST(1 AS )")
+        e = self.expr("CAST(1 AS 'x y')")
+        self.assertEqual(e.type_parts, [("x y", False, True)])
+        self.assertEqual(to_sql(parse("SELECT CAST(1 AS 'x y')")),
+                         "SELECT CAST(1 AS 'x y')")
         e = self.expr("count(*)")
         self.assertIsInstance(e, FuncCall)
         self.assertTrue(e.star)
         e = self.expr("abs(DISTINCT -2)")
         self.assertTrue(e.distinct)
         self.assertEqual(len(e.args), 1)
+        # SQLite parses TRUE(1)/FALSE(1) as calls of those names.
+        e = self.expr("TRUE(1)")
+        self.assertIsInstance(e, FuncCall)
+        self.assertEqual(e.name, "TRUE")
+        # The clock words work bare, never with parentheses.
+        e = self.expr("current_date")
+        self.assertIsInstance(e, Current)
+        self.assertEqual(e.word, "current_date")
+        self.assertEqual(to_sql(parse("SELECT CURRENT_TIMESTAMP")),
+                         "SELECT CURRENT_TIMESTAMP")
+
+    def test_current_words_and_clock(self):
+        # The whole language: keyword words SQLite refuses as names.
+        for bad in ["SELECT IN", "SELECT AS", "SELECT WHERE", "SELECT select",
+                    "SELECT BETWEEN", "SELECT CAST x", "SELECT 3 NULL",
+                    "SELECT 1 CASE", "SELECT AND 1", "SELECT 1 + AND",
+                    "SELECT 1 LEFT", "SELECT 1 AS NULL", "SELECT 1 COLLATE AND",
+                    "SELECT CAST(1 AS AND)", "SELECT current_date(1)",
+                    "SELECT NULL(1)", "SELECT 1 IS NOT", "SELECT 1 LIKE",
+                    "SELECT a.b.c.d", 'SELECT "a"."b"."c"."d"',
+                    "SELECT CAST(1 AS (4))"]:
+            with self.subTest(bad=bad):
+                with self.assertRaises(SQLError):
+                    parse(bad)
+        # And the words SQLite does accept in those places.
+        for good in ["SELECT 1 key", "SELECT 1 AS key", "SELECT 1 AS 'x y'",
+                     "SELECT 1 'x'", "SELECT 'a' 'b'", "SELECT 1 END",
+                     "SELECT 1 cast", "SELECT end", "SELECT key(1)",
+                     "SELECT 1 COLLATE 'x'", "SELECT 1 COLLATE CAST",
+                     "SELECT CAST(1 AS)", "SELECT CAST(1 AS my type)",
+                     "SELECT current_time", "SELECT 1 AS RAISE",
+                     "SELECT 1 REGEXP 2", "SELECT 1 NOT MATCH 2",
+                     "SELECT regexp"]:
+            with self.subTest(good=good):
+                self.assertIsNotNone(parse(good))
+        # A dotted name has at most three parts.
+        self.assertIsInstance(self.expr("a.b.c"), ColumnRef)
 
     def test_collate(self):
         e = self.expr("x COLLATE nocase")
@@ -315,11 +409,15 @@ class TestParseBasics(unittest.TestCase):
         for bad in ["SELECT", "SELECT 1 +", "SELECT (1", "SELECT 1)",
                     "SELECT ,", "SELECT 1,,2", "SELECT 1 foo bar",
                     "SELECT CASE END", "SELECT CASE WHEN 1 END",
-                    "SELECT CAST(", "SELECT CAST(1 AS)", "SELECT 1 AS",
+                    "SELECT CAST(", "SELECT 1 AS",
                     "SELECT 1 LIMIT", "SELECT 1 WHERE", "SELECT 1 BETWEEN 1",
                     "SELECT x IS", "SELECT 1 COLLATE", "SELCT 1",
                     "SELECT 'abc", "SELECT [abc", "SELECT 1 #", "SELECT !",
-                    "SELECT 1 ESCAPE 2", "SELECT f(1", "SELECT (SELECT 1)"]:
+                    "SELECT 1 ESCAPE 2", "SELECT f(1", "SELECT (SELECT 1)",
+                    "SELECT IN", "SELECT 3 NULL", "SELECT 1 CASE",
+                    "SELECT 1 NOT", "SELECT 1 NOT NOT 1", "SELECT 1 FROM t",
+                    "SELECT *", "SELECT 1 x y", "SELECT 1 AS a.b",
+                    "SELECT 1 LIMIT 2, 3 OFFSET 4", "SELECT 1 OFFSET 2"]:
             with self.subTest(bad=bad):
                 try:
                     parse(bad)

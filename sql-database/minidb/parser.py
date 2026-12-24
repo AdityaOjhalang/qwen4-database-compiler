@@ -29,6 +29,17 @@ is read at the relational level and its ESCAPE operand above it, as in
 the SQLite grammar; BETWEEN reads its low bound at the equality level
 and its high bound at the relational level.
 
+Keyword handling matches what SQLite 3.49 accepts, probed word by word
+against sqlite3: most keywords are ordinary names in expression and
+alias position (KEY, END, CAST, ROW, ...), and only some are reserved
+everywhere (AND, SELECT, WHERE, ...). The sets _HEAD_BAD, _BARE_ALIAS_BAD,
+_AS_ALIAS_BAD and _IDENT_BAD list, per context, the words SQLite refuses
+there. Prefix NOT is allowed at every position where an
+expression may start (2 + NOT -1 works), and `x IS [NOT] TRUE/FALSE`
+whose right side is the bare TRUE/FALSE keyword (parentheses do not
+wrap a node in SQLite's tree, and neither does ours) becomes a postfix
+truth test, not a comparison with 1 or 0.
+
 Deep input works: chains of 2,000 + or AND terms are read by a loop, not
 by recursion, and 100 nested parentheses need only a little stack. The
 module raises the recursion limit (pure-Python frames cost no C stack in
@@ -74,8 +85,54 @@ _BINPREC = {
 
 _BARE_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_$]*\Z")
 
-# Words that start a clause and are never a bare column alias here.
-_NOT_AN_ALIAS = ("where", "limit")
+# Words that may not start an expression (a bare column name, a function
+# call or a literal here). SQLite's keywords split in three: the words
+# below are reserved everywhere; the soft keywords (KEY, END, CAST, ROW,
+# ...) are ordinary names in most contexts but not in all of them. The
+# sets under each other were probed word by word against SQLite 3.49:
+# `SELECT w`, `SELECT 1 w`, `SELECT 1 AS w`, `SELECT 1 COLLATE w` and
+# `SELECT w(1)` accepted or refused, for every keyword.
+_HEAD_BAD = frozenset("""
+ADD ALL ALTER AND AS AUTOINCREMENT BETWEEN CASE CAST CHECK COLLATE COMMIT
+CONSTRAINT CREATE DEFAULT DEFERRABLE DELETE DISTINCT DROP ELSE ESCAPE EXCEPT
+EXISTS FOREIGN FROM GROUP HAVING IN INDEX INSERT INTERSECT INTO IS ISNULL
+JOIN LIMIT NOT NOTHING NOTNULL ON OR ORDER PRIMARY RAISE REFERENCES
+RETURNING SELECT SET TABLE THEN TO TRANSACTION UNION UNIQUE UPDATE USING
+VALUES WHEN WHERE
+""".split())
+
+# Words that may not be a bare result-column alias (SELECT 1 w). CAST,
+# ISNULL, NOTNULL and RAISE are fine here although they may not start an
+# expression; the join words and the operator words are not.
+_BARE_ALIAS_BAD = (_HEAD_BAD - {"CAST", "ISNULL", "NOTNULL", "RAISE"}
+                   | {"CROSS", "FULL", "GLOB", "INDEXED", "INNER", "LEFT",
+                      "LIKE", "MATCH", "NATURAL", "OUTER", "RIGHT", "REGEXP",
+                      "NULL"})
+
+# Words that may not be a name after AS. More words than for a bare alias
+# (ISNULL, NOTNULL, NULL), fewer than for a bare... none: CAST and RAISE
+# are fine here, everything _HEAD_BAD refuses except CAST and RAISE.
+_AS_ALIAS_BAD = _HEAD_BAD - {"CAST", "RAISE"} \
+    | {"ISNULL", "NOTNULL", "NULL"}
+
+# Words that may not be a collation name (SELECT 1 COLLATE w) nor a CAST
+# type name (CAST(1 AS w)) - the same set in both places. A quoted name or
+# a string literal is always fine; GLOB, LIKE, MATCH and REGEXP are fine
+# here although they may not be a bare alias.
+_IDENT_BAD = _HEAD_BAD - {"RAISE", "CAST"} \
+    | {"CROSS", "FULL", "INDEXED", "INNER", "LEFT", "NATURAL", "NULL",
+       "OUTER", "RIGHT"}
+
+# Words that may not follow a dot in a column reference (a.b, a.b.c).
+# Same shape as the after-AS set: CAST and RAISE are fine (a.cast), NULL
+# and every hard keyword is not (a.and, a.null are syntax errors). The
+# soft join and operator words are fine here (a.left, a.glob, a.true).
+_DOT_BAD = _HEAD_BAD - {"CAST", "RAISE"} | {"NULL"}
+
+# The words that work as an expression on their own, besides the literals
+# NULL, TRUE and FALSE: the clock, written without parentheses.
+_CURRENT_WORDS = frozenset(("current_date", "current_time",
+                            "current_timestamp"))
 
 
 # --------------------------------------------------------------------------
@@ -140,6 +197,20 @@ class BlobLiteral(Node):
 
     def sql(self):
         return "x'" + self.value.hex() + "'"
+
+
+class Current(Node):
+    """CURRENT_DATE, CURRENT_TIME or CURRENT_TIMESTAMP, written without
+    parentheses (SQLite refuses the parenthesized form). SQLite evaluates
+    the word at run time; the parser keeps it as written."""
+
+    __slots__ = ("word",)
+
+    def __init__(self, word):
+        self.word = word
+
+    def sql(self):
+        return self.word
 
 
 class NullLiteral(Node):
@@ -213,6 +284,26 @@ class BinaryOp(Node):
         return "(" + self.left.sql() + " " + self.op + " " + self.right.sql() + ")"
 
 
+class IsBool(Node):
+    """x IS TRUE / IS NOT TRUE / IS FALSE / IS NOT FALSE. SQLite tests the
+    truth of x here (a non-zero number is true; zero, text and NULL are
+    not) - not a comparison with 1 or 0 - whenever the right side of the
+    general IS is the bare TRUE/FALSE keyword. Parentheses do not wrap a
+    node in SQLite's tree, and none do in ours, so `x IS (TRUE)` is this
+    form too. `x IS NULL` needs no form of its own: comparing with NULL
+    gives the same answer, so it stays a BinaryOp."""
+
+    __slots__ = ("operand", "form")
+
+    def __init__(self, operand, form):
+        self.operand = operand
+        self.form = form    # "IS TRUE", "IS NOT TRUE", "IS FALSE",
+        #                  # "IS NOT FALSE"
+
+    def sql(self):
+        return "(" + self.operand.sql() + " " + self.form + ")"
+
+
 class Between(Node):
     __slots__ = ("operand", "low", "high", "negated")
 
@@ -243,7 +334,8 @@ class InList(Node):
 
 
 class Like(Node):
-    """x LIKE y [ESCAPE z], x GLOB y; kind is 'LIKE' or 'GLOB'."""
+    """x LIKE y [ESCAPE z], x GLOB y, x MATCH y, x REGEXP y; kind is the
+    word as SQLite reads it ('LIKE', 'GLOB', 'MATCH', 'REGEXP')."""
 
     __slots__ = ("operand", "pattern", "escape", "negated", "kind")
 
@@ -277,16 +369,23 @@ class IsNull(Node):
 
 
 class Collate(Node):
-    __slots__ = ("operand", "name", "quoted")
+    """x COLLATE name; SQLite accepts a bare word, a quoted name or a
+    string literal as the collation name."""
 
-    def __init__(self, operand, name, quoted=False):
+    __slots__ = ("operand", "name", "quoted", "is_string")
+
+    def __init__(self, operand, name, quoted=False, is_string=False):
         self.operand = operand
         self.name = name
         self.quoted = quoted
+        self.is_string = is_string
 
     def sql(self):
-        return "(" + self.operand.sql() + " COLLATE " \
-            + _quote_name(self.name, self.quoted) + ")"
+        if self.is_string:
+            name = "'" + self.name.replace("'", "''") + "'"
+        else:
+            name = _quote_name(self.name, self.quoted)
+        return "(" + self.operand.sql() + " COLLATE " + name + ")"
 
 
 class Case(Node):
@@ -313,9 +412,11 @@ class Case(Node):
 
 
 class Cast(Node):
-    """CAST(x AS type name). type_parts is a list of (text, quoted) pairs
-    (SQLite type names may be several words, as in DOUBLE PRECISION);
-    size_args is None or (n,) or (n, m)."""
+    """CAST(x AS type name). type_parts is a list of (text, quoted,
+    is_string) triples - SQLite type names may be several bare words (as
+    in DOUBLE PRECISION), one quoted name or one string literal, and may
+    also be empty (CAST(1 AS) returns the value untouched); size_args is
+    None or (n,) or (n, m)."""
 
     __slots__ = ("operand", "type_parts", "size_args")
 
@@ -325,7 +426,13 @@ class Cast(Node):
         self.size_args = size_args
 
     def sql(self):
-        name = " ".join(_quote_name(t, q) for t, q in self.type_parts)
+        parts = []
+        for text, quoted, is_string in self.type_parts:
+            if is_string:
+                parts.append("'" + text.replace("'", "''") + "'")
+            else:
+                parts.append(_quote_name(text, quoted))
+        name = " ".join(parts)
         if self.size_args:
             name += "(" + ", ".join(str(a) for a in self.size_args) + ")"
         return "CAST(" + self.operand.sql() + " AS " + name + ")"
@@ -348,8 +455,14 @@ class FuncCall(Node):
         else:
             inner = ", ".join(arg.sql() for arg in self.args)
             if self.distinct:
-                inner = "DISTINCT " + inner
-        return self.name + "(" + inner + ")"
+                inner = "DISTINCT " + inner if inner else "DISTINCT"
+        # A name that is not one bare word, or that is a hard keyword
+        # ("a b"(1), "SELECT"(1)), keeps its quotes: the bare form would
+        # not read back as a single function name.
+        name = self.name
+        if not (_BARE_NAME.match(name) and name.upper() not in _HEAD_BAD):
+            name = _quote_name(name, True)
+        return name + "(" + inner + ")"
 
 
 class ResultItem:
@@ -502,17 +615,26 @@ class _Parser:
         if self.at_kw("as"):
             self.advance()
             tok = self.peek()
-            if tok.kind not in (NAME, QNAME):
+            if tok.kind == STRING:
+                # SELECT 1 AS 'x y' is a name like any other; it renders
+                # quoted so that text like "select" stays a name.
+                self.advance()
+                alias, quoted = tok.value, True
+            elif tok.kind in (NAME, QNAME) \
+                    and not (tok.kind == NAME
+                             and tok.value.upper() in _AS_ALIAS_BAD):
+                alias, quoted = tok.value, tok.kind == QNAME
+                self.advance()
+            else:
                 self.error("expected a column name after AS", tok)
-            alias = tok.value
-            quoted = tok.kind == QNAME
-            self.advance()
-        elif self.peek().kind in (NAME, QNAME) \
-                and not self.at_kw(*_NOT_AN_ALIAS):
-            # A bare alias: any word that is not a clause start.
+        elif self.peek().kind in (NAME, QNAME, STRING) and not (
+                self.peek().kind == NAME
+                and self.peek().value.upper() in _BARE_ALIAS_BAD):
+            # A bare alias: SELECT 1 'x' and SELECT 1 key are names, but
+            # SELECT 1 left or SELECT 1 null is not.
             tok = self.advance()
             alias = tok.value
-            quoted = tok.kind == QNAME
+            quoted = tok.kind in (QNAME, STRING)
         return ResultItem(expr, alias, quoted, source)
 
     # -- expressions -------------------------------------------------------
@@ -536,11 +658,15 @@ class _Parser:
                     break
                 self.advance()
                 name_tok = self.peek()
-                if name_tok.kind not in (NAME, QNAME):
+                if name_tok.kind not in (NAME, QNAME, STRING) or (
+                        name_tok.kind == NAME
+                        and name_tok.value.upper() in _IDENT_BAD):
                     self.error("expected a collation name after COLLATE",
                                name_tok)
                 self.advance()
-                left = Collate(left, name_tok.value, name_tok.kind == QNAME)
+                left = Collate(left, name_tok.value,
+                               name_tok.kind == QNAME,
+                               name_tok.kind == STRING)
                 continue
             if word == "isnull":
                 if P_EQUAL < min_prec:
@@ -564,13 +690,14 @@ class _Parser:
                     self.advance()
                     left = IsNull(left, "NOT NULL")
                     continue
-                if nxt_word in ("between", "in", "like", "glob"):
+                if nxt_word in ("between", "in", "like", "glob", "match",
+                                "regexp"):
                     self.advance()
                     self.advance()
                     left = self.parse_infix4(nxt_word, left, True)
                     continue
                 break
-            if word in ("between", "in", "like", "glob"):
+            if word in ("between", "in", "like", "glob", "match", "regexp"):
                 if P_EQUAL < min_prec:
                     break
                 self.advance()
@@ -620,10 +747,16 @@ class _Parser:
                     self.error("expected , or ) in the IN list")
             self.advance()
             return InList(left, items, negated)
-        kind = "LIKE" if word == "like" else "GLOB"
+        # LIKE, GLOB and (as SQLite's grammar has them) MATCH and REGEXP
+        # read their pattern at the relational level, and all four take an
+        # ESCAPE operand above it: SQLite's parser accepts `1 GLOB 2
+        # ESCAPE 3` too (it fails later, when the GLOB function is
+        # resolved with the wrong number of arguments - not at parse
+        # time), and refuses a second ESCAPE.
+        kind = word.upper()
         pattern = self.parse_expr(P_RELATIONAL)
         escape = None
-        if kind == "LIKE" and self.at_kw("escape"):
+        if self.at_kw("escape"):
             self.advance()
             escape = self.parse_expr(P_BITWISE)
         return Like(left, pattern, escape, negated, kind)
@@ -638,17 +771,19 @@ class _Parser:
             self.advance()
             op = "IS NOT DISTINCT FROM" if negated else "IS DISTINCT FROM"
             return BinaryOp(op, left, self.parse_expr(P_EQUAL + 1))
-        if self.at_kw("null"):
-            self.advance()
-            right = NullLiteral()
-        elif self.at_kw("true"):
-            self.advance()
-            right = BoolLiteral(True)
-        elif self.at_kw("false"):
-            self.advance()
-            right = BoolLiteral(False)
-        else:
-            right = self.parse_expr(P_EQUAL + 1)
+        # The right side is any expression read above the equality level,
+        # so `1 IS NOT NULL + 1` reads as `1 IS NOT (NULL + 1)` and
+        # `7 IS TRUE * TRUE` as `7 IS (TRUE * TRUE)`, as SQLite does.
+        # When it is the bare TRUE/FALSE keyword the form is a truth
+        # test, not a comparison with 1 or 0: `3 IS TRUE` is 1.
+        # Parentheses do not wrap a node (in SQLite's tree as in ours),
+        # so `x IS (TRUE)` is the truth test too. NULL needs no form of
+        # its own: comparing with NULL gives the same answer as IS NULL.
+        right = self.parse_expr(P_EQUAL + 1)
+        if isinstance(right, BoolLiteral):
+            form = ("IS NOT " if negated else "IS ") \
+                + ("TRUE" if right.value else "FALSE")
+            return IsBool(left, form)
         return BinaryOp("IS NOT" if negated else "IS", left, right)
 
     def parse_prefix(self, min_prec):
@@ -656,10 +791,11 @@ class _Parser:
         if tok.kind == PUNCT and tok.value in ("-", "+", "~"):
             self.advance()
             return UnaryOp(tok.value, self.parse_prefix(min_prec))
-        if tok.kind == NAME and tok.value.lower() == "not" \
-                and min_prec <= P_NOT:
+        if tok.kind == NAME and tok.value.lower() == "not":
             self.advance()
-            # The operand may hold another NOT (NOT NOT 1) but no AND/OR.
+            # Prefix NOT is allowed wherever an expression may start -
+            # `2 + NOT -1` and `7 GLOB NOT NULL` are valid - and its
+            # operand may hold another NOT but no AND/OR.
             return UnaryOp("NOT", self.parse_expr(P_NOT))
         return self.parse_primary()
 
@@ -690,24 +826,47 @@ class _Parser:
             self.advance()
             return Param(tok.value)
         if tok.kind == QNAME:
+            # A quoted name may name a function too: "abs"(1), [x](1)
+            # are calls in SQLite ("a"."b"(1) is a syntax error).
+            if self.peek(1).kind == PUNCT and self.peek(1).value == "(":
+                return self.parse_funccall()
             self.advance()
             return self.dotted_ref([(tok.value, True)])
         if tok.kind == NAME:
             word = tok.value.lower()
+            if word == "case":
+                return self.parse_case()
+            if word == "cast":
+                if not (self.peek(1).kind == PUNCT
+                        and self.peek(1).value == "("):
+                    self.error("expected ( after CAST", tok)
+                return self.parse_cast()
+            if word in _CURRENT_WORDS:
+                if self.peek(1).kind == PUNCT and self.peek(1).value == "(":
+                    self.error("these words take no parentheses", tok)
+                self.advance()
+                return Current(tok.value)
             if word == "null":
                 self.advance()
                 return NullLiteral()
-            if word == "true":
+            if word in ("true", "false"):
+                # SQLite parses TRUE(1)/FALSE(1) as a call of a function
+                # with that name (it fails at run time, not at parse),
+                # and true.x / false.x as a column name - only the bare
+                # word is the literal.
+                nxt = self.peek(1)
+                if nxt.kind == PUNCT and nxt.value == "(":
+                    return self.parse_funccall()
+                if nxt.kind == PUNCT and nxt.value == ".":
+                    self.advance()
+                    return self.dotted_ref([(tok.value, False)])
                 self.advance()
-                return BoolLiteral(True)
-            if word == "false":
-                self.advance()
-                return BoolLiteral(False)
-            if word == "case":
-                return self.parse_case()
-            if word == "cast" and self.peek(1).kind == PUNCT \
-                    and self.peek(1).value == "(":
-                return self.parse_cast()
+                return BoolLiteral(word == "true")
+            if tok.value.upper() in _HEAD_BAD:
+                # A keyword that cannot start an expression: SELECT IN,
+                # SELECT AS, SELECT 3 NULL and the rest are syntax
+                # errors in SQLite.
+                self.error("unexpected keyword", tok)
             if self.peek(1).kind == PUNCT and self.peek(1).value == "(":
                 return self.parse_funccall()
             self.advance()
@@ -716,9 +875,20 @@ class _Parser:
 
     def dotted_ref(self, parts):
         while self.at_punct("."):
+            if len(parts) >= 3:
+                # SQLite reads at most three parts: a.b.c works,
+                # a.b.c.d is a syntax error near the last dot.
+                self.error("a column name has at most three parts",
+                           self.peek())
             self.advance()
             tok = self.peek()
-            if tok.kind not in (NAME, QNAME):
+            if tok.kind not in (NAME, QNAME) or (
+                    tok.kind == NAME
+                    and tok.value.upper() in _DOT_BAD):
+                # After the dot the word rules are those of a name
+                # after AS: CAST and RAISE are fine (a.cast, a.raise),
+                # NULL and every hard keyword is not (a.and is a
+                # syntax error).
                 self.error("expected a name after .", tok)
             self.advance()
             parts.append((tok.value, tok.kind == QNAME))
@@ -739,6 +909,13 @@ class _Parser:
             if self.at_kw("distinct"):
                 self.advance()
                 distinct = True
+            elif self.at_kw("all"):
+                # SQLite swallows one leading ALL or DISTINCT inside the
+                # argument list of any call: abs(ALL 1) is abs(1),
+                # count(ALL) is count(). It cannot be repeated and it
+                # does not fit the * form (count(ALL *) is a syntax
+                # error, as is abs(ALL, 1)).
+                self.advance()
             if not self.at_punct(")"):
                 args.append(self.parse_expr())
                 while self.at_punct(","):
@@ -780,19 +957,26 @@ class _Parser:
         if not self.at_kw("as"):
             self.error("expected AS in CAST")
         self.advance()
+        # The type name may be empty - CAST(1 AS) is valid and returns
+        # the value untouched - and may run to several words (DOUBLE
+        # PRECISION); a quoted name or a string literal is one word.
         type_parts = []
         while True:
             tok = self.peek()
-            if tok.kind not in (NAME, QNAME):
-                self.error("expected a type name in CAST", tok)
-            self.advance()
-            type_parts.append((tok.value, tok.kind == QNAME))
-            # SQLite type names may run to several words (DOUBLE
-            # PRECISION); they end at the ( or ) that follows.
-            if self.peek().kind not in (NAME, QNAME):
+            if tok.kind in (NAME, QNAME, STRING) and not (
+                    tok.kind == NAME
+                    and tok.value.upper() in _IDENT_BAD):
+                self.advance()
+                type_parts.append((tok.value, tok.kind == QNAME,
+                                   tok.kind == STRING))
+            else:
                 break
         size_args = None
         if self.at_punct("("):
+            if not type_parts:
+                # CAST(1 AS (4)) is a syntax error: the size belongs to
+                # a type name, and there is none.
+                self.error("expected a type name in CAST", tok=None)
             self.advance()
             size_args = [self._cast_size()]
             if self.at_punct(","):
