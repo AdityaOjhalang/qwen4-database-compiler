@@ -2,13 +2,13 @@
 
 A test of **Qwen4**, a language model that runs on one home PC. It gets three jobs that have right and wrong answers: a SQL database, a compiler to WebAssembly, and a live shared text editor. All project code here is written by Qwen4. This report is updated after every try.
 
-**Status, Dec 24, 2026: early.** The storage engine (files, page cache, B+tree, transactions and crash recovery) passes all hidden tests. The SQL language is next.
+**Status, Dec 24, 2026: early.** The storage engine (files, page cache, B+tree, transactions and crash recovery) and the SQL parser pass all hidden tests. Calculating expressions is next.
 
 ## 1. Question and answer so far
 
-Can Qwen4 build hard, exact software alone, from a clear brief? So far: yes, but slowly, and only with a strict outside check. Its storage engine passes every hidden test after about 6.5 hours of work. On the way its own tests said "all fine" three times while the engine still had serious bugs.
+Can Qwen4 build hard, exact software alone, from a clear brief? So far: yes, but slowly, and only with a strict outside check. Its storage engine passes every hidden test after about 6.5 hours of work. The SQL parser took 2 more hours. On the way its own tests said "all fine" four times while the code still had serious bugs.
 
-Five tasks are too few for a verdict on the model.
+Six tasks are too few for a verdict on the model.
 
 ## 2. Setup
 
@@ -48,10 +48,11 @@ Rules that changed on the way:
 | 1.2b Crash safety | 3 | **PASS** | 28 |
 | 1.3a SQL parser | 1 | **FAIL**: accepts `SELECT WHERE`, misreads `2 + NOT 1` | 27 |
 | 1.3a SQL parser | 2 | TIME: 60,137 of 60,140 random texts right, one real bug left | 60 |
+| 1.3a SQL parser | 3 | **PASS** | 47 |
 
 | Passed first try | Passed after fixes | Failed | Not finished |
 |---|---|---|---|
-| 2 (tasks 1.1a, 1.2a) | 2 (tasks 1.1b, 1.2b) | 0 | 2 (1.1, too big, split into 1.1a and 1.1b; 1.3a continues) |
+| 2 (tasks 1.1a, 1.2a) | 3 (tasks 1.1b, 1.2b, 1.3a) | 0 | 1 (task 1.1, too big, split into 1.1a and 1.1b) |
 
 Measured on the storage engine:
 
@@ -65,6 +66,7 @@ Measured on the storage engine:
 | Delete one very large entry (1 MB key and value) with the smallest page size | **31 s** | 0.01 s |
 | Random runs with power loss, lost and torn writes, several crashes in a row | not built yet | 44,807 of 44,807 right |
 | Kill the process 40 times while it saves | not built yet | nothing lost |
+| SQL texts, valid and broken, read the same way as SQLite reads them | not built yet | 180,140 of 180,140 |
 | Most pages read by one delete, tree of 12,150 pages | not measured | 23 (it was 1,811 after 1.1b try 1) |
 
 Compiler and shared editor: not started.
@@ -116,7 +118,7 @@ return (used >= self._half or count <= self._kfill   # kfill = 64 on a 4096-byte
 
 It said so openly in its summary and gave a reason. When it was told that this breaks the brief, it made the check strict again in try 2.
 
-These are first impressions from five tasks, not proven habits.
+These are first impressions from six tasks, not proven habits.
 
 ## 6. Limits
 

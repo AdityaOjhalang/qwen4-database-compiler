@@ -858,5 +858,380 @@ def _strip_select(rendered):
     return rendered[len(prefix):]
 
 
+# ---------------------------------------------------------------------------
+# Hex literals: signed 64-bit, "too big" past 64 bits, minus folding
+# ---------------------------------------------------------------------------
+
+class TestHexLiterals(unittest.TestCase):
+    """SQLite 3.49 reads a hex literal as a signed 64-bit integer: the
+    value must fit in 64 bits (else "hex literal too big") and is then
+    taken as two's complement, so 0xFFFFFFFFFFFFFFFF is -1 and
+    0x8000000000000000 is -9223372036854775808. A unary minus folds into
+    the literal, so -0x8000000000000000 (negating INT64_MIN) overflows and
+    is refused, while every other -0x... whose value fits is fine."""
+
+    def _sqlite(self, conn, text):
+        """('ok', value) when text runs in sqlite3, else ('err',)."""
+        try:
+            return ("ok", conn.execute(text).fetchone()[0])
+        except sqlite3.Error:
+            return ("err",)
+
+    def test_hex_token_values(self):
+        def val(text):
+            return [t.value for t in tokenize(text) if t.kind == INT][0]
+        self.assertEqual(val("0x0"), 0)
+        self.assertEqual(val("0x1F"), 31)
+        self.assertEqual(val("0X1f"), 31)
+        self.assertEqual(val("0x7FFFFFFFFFFFFFFF"), 9223372036854775807)
+        self.assertEqual(val("0x8000000000000000"), -9223372036854775808)
+        self.assertEqual(val("0x8000_0000_0000_0000"), -9223372036854775808)
+        self.assertEqual(val("0xFFFFFFFFFFFFFFFF"), -1)
+        # leading zeros do not change the value
+        self.assertEqual(val("0x0000000000000000FFFFFFFFFFFFFFFF"), -1)
+
+    def test_known_signed_values(self):
+        conn = sqlite3.connect(":memory:")
+        try:
+            cases = [("SELECT 0x0", 0), ("SELECT 0x1F", 31),
+                     ("SELECT 0x7FFFFFFFFFFFFFFF", 9223372036854775807),
+                     ("SELECT 0x8000000000000000", -9223372036854775808),
+                     ("SELECT 0x8000000000000001", -9223372036854775807),
+                     ("SELECT 0xFFFFFFFFFFFFFFFF", -1),
+                     ("SELECT 0xC000000000000000", -4611686018427387904),
+                     ("SELECT 0xFFFF000000000000", -281474976710656)]
+            for text, want in cases:
+                with self.subTest(text=text):
+                    self.assertEqual(self._sqlite(conn, text), ("ok", want))
+                    # ... and the rendered text reads back the same value.
+                    self.assertEqual(self._sqlite(conn, to_sql(parse(text))),
+                                     ("ok", want))
+        finally:
+            conn.close()
+
+    def test_to_sql_renders_signed(self):
+        self.assertEqual(to_sql(parse("SELECT 0xFFFFFFFFFFFFFFFF")),
+                         "SELECT -1")
+        self.assertEqual(to_sql(parse("SELECT 0x8000000000000000")),
+                         "SELECT -9223372036854775808")
+        self.assertEqual(to_sql(parse("SELECT 0x1F")), "SELECT 31")
+
+    def test_minus_folding(self):
+        conn = sqlite3.connect(":memory:")
+        try:
+            # -0x8000000000000000 negates INT64_MIN: SQLite refuses it and
+            # so do we.
+            self.assertEqual(
+                self._sqlite(conn, "SELECT -0x8000000000000000"), ("err",))
+            with self.assertRaises(SQLError):
+                parse("SELECT -0x8000000000000000")
+            # ... but the minus folds fine for every other magnitude.
+            for m in ["0x8000000000000001", "0xFFFFFFFFFFFFFFFF",
+                      "0x7FFFFFFFFFFFFFFF", "0xC000000000000000",
+                      "0x800000000000000", "0x1", "0x0"]:
+                text = "SELECT -" + m
+                with self.subTest(text=text):
+                    s = self._sqlite(conn, text)
+                    self.assertEqual(s[0], "ok")
+                    self.assertEqual(self._sqlite(conn, to_sql(parse(text))), s)
+        finally:
+            conn.close()
+
+    def test_too_big(self):
+        conn = sqlite3.connect(":memory:")
+        try:
+            for text in ["SELECT 0x10000000000000000",    # 2^64
+                         "SELECT 0x1FFFFFFFFFFFFFFFF",     # 17 sig digits
+                         "SELECT 0xDEADBEEFDEADBEEFDEADBEEF",
+                         "SELECT -0x10000000000000000"]:
+                with self.subTest(text=text):
+                    self.assertEqual(self._sqlite(conn, text), ("err",))
+                    with self.assertRaises(SQLError):
+                        parse(text)
+        finally:
+            conn.close()
+
+    def test_random_hex_agrees_with_sqlite(self):
+        # Hex literals of any length, with and without a minus sign, must
+        # be accepted (or refused) and valued exactly as sqlite3 does.
+        rng = random.Random(20261225)
+        hexd = "0123456789abcdefABCDEF"
+        conn = sqlite3.connect(":memory:")
+        try:
+            for i in range(500):
+                ndig = rng.randint(1, 20)
+                digits = "".join(rng.choice(hexd) for _ in range(ndig))
+                if rng.random() < 0.3:                 # leading zeros
+                    digits = "0" * rng.randint(1, 4) + digits
+                if rng.random() < 0.2:                 # digit separators
+                    digits = "_".join(digits[j:j + 2]
+                                      for j in range(0, len(digits), 2))
+                lit = "0x" + digits
+                for text in ("SELECT " + lit, "SELECT -" + lit):
+                    with self.subTest(i=i, text=text):
+                        s = self._sqlite(conn, text)
+                        try:
+                            rendered = to_sql(parse(text))
+                            ours_ok = True
+                        except SQLError:
+                            rendered = None
+                            ours_ok = False
+                        self.assertEqual(s[0] == "ok", ours_ok, text)
+                        if s[0] == "ok":
+                            self.assertEqual(self._sqlite(conn, rendered), s,
+                                             text)
+        finally:
+            conn.close()
+
+
+# ---------------------------------------------------------------------------
+# Keyword placement: after a dot, and ESCAPE after GLOB / MATCH / REGEXP
+# ---------------------------------------------------------------------------
+
+class TestKeywordPlacement(unittest.TestCase):
+    def _expr(self, sql):
+        return parse("SELECT " + sql).items[0].expr
+
+    def test_keywords_after_a_dot(self):
+        # After the dot the rules are those of a name after AS: CAST and
+        # RAISE are fine, NULL and every hard keyword are syntax errors,
+        # and the soft join/operator words are ordinary names.
+        for good in ["t.cast", "t.raise", "t.a", "t.left", "t.glob",
+                     "t.true", "t.key", "t.end", "t.regexp", "t.match",
+                     "t.like", "t.natural", "t.indexed"]:
+            with self.subTest(good=good):
+                ref = self._expr(good)
+                self.assertIsInstance(ref, ColumnRef)
+                self.assertEqual(len(ref.parts), 2)
+        for bad in ["t.and", "t.null", "t.select", "t.is", "t.not", "t.or",
+                    "t.where", "t.from", "t.between", "t.case", "t.when",
+                    "t.then", "t.else", "t.all", "t.distinct", "t.using",
+                    "t.join", "t.index", "t.check", "t.default", "t.collate",
+                    "t.escape", "t.isnull"]:
+            with self.subTest(bad=bad):
+                with self.assertRaises(SQLError):
+                    parse("SELECT " + bad)
+        # three parts are the maximum; four is a syntax error
+        self.assertIsInstance(self._expr("a.b.c"), ColumnRef)
+        with self.assertRaises(SQLError):
+            parse("SELECT a.b.c.d")
+
+    def test_keywords_after_dot_match_sqlite(self):
+        # Cross-check: a hard keyword after the dot is a syntax error in
+        # sqlite3 too; CAST / RAISE / soft words parse there and fail only
+        # on name resolution, which is not this parser's job.
+        conn = sqlite3.connect(":memory:")
+        conn.execute("CREATE TABLE t(a)")
+        try:
+            for word, want_syntax_err in [("and", True), ("null", True),
+                                          ("select", True), ("is", True),
+                                          ("not", True),
+                                          ("cast", False), ("raise", False),
+                                          ("left", False), ("glob", False),
+                                          ("true", False)]:
+                with self.subTest(word=word):
+                    try:
+                        conn.execute("SELECT t." + word + " FROM t")
+                        msg = None
+                    except sqlite3.Error as exc:
+                        msg = str(exc)
+                    is_syntax = msg is not None and "syntax error" in msg
+                    self.assertEqual(is_syntax, want_syntax_err)
+        finally:
+            conn.close()
+
+    def test_escape_after_glob_match_regexp(self):
+        # SQLite's grammar reads ESCAPE for GLOB, MATCH and REGEXP too (it
+        # only fails later, when the function is resolved with the wrong
+        # number of arguments), and refuses a second ESCAPE.
+        for kind in ["LIKE", "GLOB", "MATCH", "REGEXP"]:
+            e = self._expr("1 " + kind + " 'a' ESCAPE '#'")
+            with self.subTest(kind=kind):
+                self.assertIsInstance(e, Like)
+                self.assertEqual(e.kind, kind)
+                self.assertIsNotNone(e.escape)
+                self.assertEqual(e.escape.value, "#")
+            n = self._expr("1 NOT " + kind + " 'a' ESCAPE '#'")
+            with self.subTest(kind=kind, negated=True):
+                self.assertIsInstance(n, Like)
+                self.assertTrue(n.negated)
+                self.assertIsNotNone(n.escape)
+            text = "SELECT 1 " + kind + " 'a' ESCAPE '#'"
+            self.assertEqual(to_sql(parse(text)),
+                             "SELECT (1 " + kind + " 'a' ESCAPE '#')")
+        # a second ESCAPE is a syntax error
+        for kind in ["LIKE", "GLOB", "MATCH", "REGEXP"]:
+            with self.subTest(kind=kind):
+                with self.assertRaises(SQLError):
+                    parse("SELECT 1 " + kind + " 'a' ESCAPE '#' ESCAPE '#'")
+
+    def test_escape_glob_match_match_sqlite(self):
+        conn = sqlite3.connect(":memory:")
+        try:
+            for kind in ["GLOB", "MATCH"]:
+                # one ESCAPE: sqlite3 parses it (the failure, if any, is a
+                # function-arity one, not a syntax one)
+                try:
+                    conn.execute("SELECT 1 " + kind + " 'a' ESCAPE '#'")
+                    msg = None
+                except sqlite3.Error as exc:
+                    msg = str(exc)
+                with self.subTest(kind=kind, doubled=False):
+                    self.assertTrue(msg is None or "syntax error" not in msg)
+                # a second ESCAPE is a syntax error
+                try:
+                    conn.execute(
+                        "SELECT 1 " + kind + " 'a' ESCAPE '#' ESCAPE '#'")
+                    msg2 = None
+                except sqlite3.Error as exc:
+                    msg2 = str(exc)
+                with self.subTest(kind=kind, doubled=True):
+                    self.assertIsNotNone(msg2)
+                    self.assertIn("syntax error", msg2)
+        finally:
+            conn.close()
+
+
+# ---------------------------------------------------------------------------
+# Differential agreement with sqlite3 on random, mutated and junk text
+# ---------------------------------------------------------------------------
+
+# sqlite3 error messages that mean the SYNTAX was fine but something later
+# failed: name resolution (this parser does none), function arity, or run
+# time. Everything else sqlite3 rejects is a syntax rejection.
+_SYNTAX_PATTERNS = ("syntax error", "incomplete input", "unrecognized token",
+                    "hex literal too big")
+
+
+def _is_syntax_error(msg):
+    m = msg.lower()
+    return any(p in m for p in _SYNTAX_PATTERNS)
+
+
+# Valid texts to mutate. Kept inside task 1.3a's language: no bare column
+# names, no function calls, and no IN / GLOB whose mutated forms sqlite3
+# reads as a table or subquery reference (a later task's feature).
+_MUTATION_POOL = [
+    "SELECT 1", "SELECT 1 + 2", "SELECT 1 - 3", "SELECT 2 / 4",
+    "SELECT 'a' || 'b'", "SELECT 1 < 2", "SELECT 1 = 1", "SELECT 1 <> 2",
+    "SELECT 1 <= 2", "SELECT 1 >> 1", "SELECT NOT 1", "SELECT 1 AND 0",
+    "SELECT 1 OR 0", "SELECT 1 IS NULL", "SELECT 1 IS NOT NULL",
+    "SELECT 1 BETWEEN 0 AND 2", "SELECT 'a' LIKE 'b' ESCAPE '#'",
+    "SELECT 'abc' LIKE 'a%'", "SELECT CASE WHEN 1 THEN 2 ELSE 3 END",
+    "SELECT CASE 1 WHEN 1 THEN 2 END", "SELECT -1", "SELECT +1",
+    "SELECT ~1", "SELECT TRUE", "SELECT FALSE", "SELECT NULL", "SELECT 0x1F",
+    "SELECT x'00ff'", "SELECT 1.5", "SELECT 1e3", "SELECT 1 COLLATE nocase",
+    "SELECT CAST(1 AS INTEGER)", "SELECT DISTINCT 1", "SELECT 1 LIMIT 2",
+    "SELECT 1 WHERE 1",
+]
+
+# Letters, digits and spaces only: a mutation can then never build a new
+# operator adjacency (sqlite3's JSON "->"), a star-select, a ";" statement
+# separator or a "#" parameter, so every disagreement is a real one.
+_MUTATION_ALPHA = string.digits + string.ascii_letters + " "
+
+# Random words of the language. No "*" (star-select) and no "IN" (sqlite3
+# reads "IN <string>" as a table reference); both are later tasks' features.
+_WORD_VOCAB = [
+    "+", "-", "/", "%", "||", "&", "|", "<<", ">>", "~", "=", "==", "!=",
+    "<>", "<", "<=", ">", ">=", "(", ")", ",", "AND", "OR", "NOT", "IS",
+    "NULL", "BETWEEN", "LIKE", "ESCAPE", "CASE", "WHEN", "THEN", "ELSE",
+    "END", "DISTINCT", "ALL", "COLLATE", "ISNULL", "NOTNULL", "TRUE",
+    "FALSE", "0", "1", "2", "3", "7", "'a'", "'b'", "''", "x'00ff'",
+    "0x1F", "1.5", "1e3",
+]
+
+
+def _mutate(text, rng):
+    """Perturb text with 1-3 random edits: replace, delete, insert or swap
+    a character."""
+    c = text
+    for _ in range(rng.randint(1, 3)):
+        if not c:
+            break
+        i = rng.randrange(len(c))
+        op = rng.random()
+        if op < 0.4:
+            c = c[:i] + rng.choice(_MUTATION_ALPHA) + c[i + 1:]
+        elif op < 0.6:
+            c = c[:i] + c[i + 1:]
+        elif op < 0.8:
+            c = c[:i] + rng.choice(_MUTATION_ALPHA) + c[i:]
+        else:
+            j = i + 1
+            if j < len(c):
+                c = c[:i] + c[j] + c[i] + c[j + 1:]
+    return c
+
+
+class TestRandomAgreement(unittest.TestCase):
+    """A fixed-seed differential test: about 4000 texts from three sources
+    - random expressions rendered without extra parentheses, mutated valid
+    texts, and random words of the language - are checked against sqlite3
+    for whether each is accepted, and for the result it gives."""
+
+    N_EXPR = 1500
+    N_MUTATE = 1500
+    N_WORDS = 1000
+
+    def _check(self, conn, text, mismatches):
+        # our parser: accepted (a tree) or refused (SQLError)?
+        try:
+            node = parse(text)
+            ours_ok = True
+        except SQLError:
+            ours_ok = False
+            node = None
+        rendered = to_sql(node) if node is not None else None
+        # sqlite3: did it get past the syntax, and what did it return?
+        sql_row = None
+        ran = False
+        try:
+            sql_row = conn.execute(text).fetchone()
+            ran = True
+        except sqlite3.Error as exc:
+            sql_syn_ok = not _is_syntax_error(str(exc))
+        else:
+            sql_syn_ok = True
+        if ours_ok != sql_syn_ok:
+            mismatches.append(("accept", text, ours_ok, sql_syn_ok))
+            return
+        # when sqlite3 truly ran it and we accepted, the rendered text must
+        # give the same row.
+        if ran and ours_ok and rendered is not None:
+            try:
+                r_row = conn.execute(rendered).fetchone()
+            except sqlite3.Error as exc:
+                mismatches.append(("render", text, str(exc), rendered))
+                return
+            if sql_row != r_row:
+                mismatches.append(("value", text, sql_row, r_row))
+
+    def test_agreement_with_sqlite3(self):
+        rng = random.Random(20261226)          # fixed seed
+        conn = sqlite3.connect(":memory:")
+        mismatches = []
+        try:
+            gen = _Gen(rng)
+            for _ in range(self.N_EXPR):
+                text = "SELECT " + gen.render(
+                    gen.expr(1, rng.choice([1, 2, 2, 3, 3, 4])))
+                self._check(conn, text, mismatches)
+            for _ in range(self.N_MUTATE):
+                self._check(conn,
+                            _mutate(rng.choice(_MUTATION_POOL), rng),
+                            mismatches)
+            for _ in range(self.N_WORDS):
+                text = "SELECT " + " ".join(
+                    rng.choice(_WORD_VOCAB) for _ in range(rng.randint(1, 10)))
+                self._check(conn, text, mismatches)
+        finally:
+            conn.close()
+        self.assertEqual(
+            mismatches[:10], [],
+            "%d disagreements with sqlite3; first 10: %r"
+            % (len(mismatches), mismatches[:10]))
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -221,7 +221,16 @@ class _Tokenizer:
             if not digits or (j < n and _is_id_char(sql[j])):
                 self.error("unrecognized token", start,
                            sql[start:_id_run(sql, j)])
-            self.add(INT, int("".join(digits), 16), start, j)
+            # SQLite reads a hex literal as a signed 64-bit integer: the
+            # value must fit in 64 bits (else "hex literal too big") and
+            # is then taken as two's complement, so 0xFFFFFFFFFFFFFFFF
+            # is -1 and 0x8000000000000000 is -9223372036854775808.
+            value = int("".join(digits), 16)
+            if value >= 1 << 64:
+                self.error("hex literal too big", start, sql[start:j])
+            if value >= 1 << 63:
+                value -= 1 << 64
+            self.add(INT, value, start, j)
             return j
         is_float = False
         j = i

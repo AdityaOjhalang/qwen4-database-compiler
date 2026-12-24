@@ -354,7 +354,10 @@ blob/param/punct/eof) with offsets; keywords are not recognised there -
 every bare word is a name token and the parser matches them
 case-insensitively, so quoted names are never keywords. It follows the
 SQLite 3.49 tokenizer: underscores inside numbers, `1.` and `.5` and
-`1e-3` reals, hex literals, `''` string escaping (which makes `'''x'''`
+`1e-3` reals, hex literals (read as a signed 64-bit integer, so
+`0xFFFFFFFFFFFFFFFF` is -1; a value that needs more than 64 bits is a
+"hex literal too big" error, as in SQLite), `''` string escaping (which
+makes `'''x'''`
 fall out as `'x'` with no special case), blob `x'00ff'` (odd or
 non-hex digits are one bad token, as in SQLite), `?`/`?N`/`:n`/`@n`/`$n`
 parameters, `--` and `/* */` comments (an unterminated block comment runs
@@ -379,17 +382,23 @@ C stack in 3.11+ - and to_sql renders trees a few thousand deep).
 The tree keeps, per result item, the original text of the expression (the
 column name when there is no AS), the alias and whether it was quoted,
 and the statement keeps DISTINCT/ALL, WHERE and both LIMIT forms.
-Exactness rules for `to_sql`: an integer literal keeps its exact value
-(any size - SQLite itself decides real vs integer at run time, so
+Exactness rules for `to_sql`: a decimal integer literal keeps its exact
+value (any size - SQLite itself decides real vs integer at run time, so
 `9223372036854775808` stays a real and `- 9223372036854775808` an
-integer); a real is rendered by Python's shortest round-trip repr (its
+integer), while a hex literal is already signed 64-bit and renders as
+that decimal (so `0xFFFFFFFFFFFFFFFF` renders `-1`); a real is rendered
+by Python's shortest round-trip repr (its
 original text, when the value has no SQL spelling, e.g. infinity from
 `1e400`); blobs as even lowercase hex; strings re-escaped with `''`;
-quoted names re-quoted only when needed. `to_sql` is built from the tree
+quoted names re-quoted only when needed. A unary minus folds into a hex
+literal, and SQLite refuses `-0x8000000000000000` (negating INT64_MIN
+overflows), so the parser refuses it too. `to_sql` is built from the tree
 only, and every operator comes out in parentheses, so running its text
 in SQLite gives the same value and type as the original - the test suite
 checks that on 2,000 random bare expressions (fixed seed) with no extra
-parentheses, comparing with `x IS y`, which compares value and type.
+parentheses, comparing with `x IS y`, which compares value and type, and
+on ~4,000 random, mutated and junk texts whose acceptance and result are
+compared against sqlite3.
 
 Crash durability (WAL) and the query planner are later layers; this file
 will be extended by them.

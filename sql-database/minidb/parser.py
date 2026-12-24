@@ -151,8 +151,11 @@ class Node:
 
 
 class IntegerLiteral(Node):
-    """An integer or hex literal; the value is exact, of any size. SQLite
-    decides at run time whether such a value is an integer or a real."""
+    """An integer or hex literal. A decimal literal keeps its exact value
+    of any size and SQLite decides at run time whether it is an integer
+    or a real; a hex literal is read by the tokenizer as a signed 64-bit
+    integer (two's complement), so it is always an integer and `to_sql`
+    renders that signed value."""
 
     __slots__ = ("value",)
 
@@ -790,7 +793,20 @@ class _Parser:
         tok = self.peek()
         if tok.kind == PUNCT and tok.value in ("-", "+", "~"):
             self.advance()
-            return UnaryOp(tok.value, self.parse_prefix(min_prec))
+            first = self.peek()          # first token of the operand
+            operand = self.parse_prefix(min_prec)
+            # SQLite folds a unary minus into the literal it negates. A
+            # hex literal is already read as a signed 64-bit value, so
+            # -0x8000000000000000 would negate -9223372036854775808
+            # (INT64_MIN) and overflow; SQLite refuses that text with
+            # "hex literal too big". Only a hex literal can hold INT64_MIN
+            # (decimal literals keep their positive magnitude), so testing
+            # the operand's value is enough.
+            if (tok.value == "-" and isinstance(operand, IntegerLiteral)
+                    and operand.value == -9223372036854775808):
+                self.error("hex literal too big", first,
+                           tok.text + first.text)
+            return UnaryOp(tok.value, operand)
         if tok.kind == NAME and tok.value.lower() == "not":
             self.advance()
             # Prefix NOT is allowed wherever an expression may start -
