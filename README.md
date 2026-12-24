@@ -44,10 +44,11 @@ Rules that changed on the way:
 | 1.1b B+tree loses pages | 3 | **PASS** | 60 |
 | 1.2a Transactions, write-ahead log | 1 | **PASS** | 28 |
 | 1.2b Crash safety | 1 | **FAIL**: 1 of 4 random runs with several crashes cannot be opened again | 34 |
+| 1.2b Crash safety | 2 | **FAIL**: 2 of 9,621 random crash runs cannot be opened again | 37 |
 
 | Passed first try | Passed after fixes | Failed | Not finished |
 |---|---|---|---|
-| 2 (tasks 1.1a, 1.2a) | 1 (task 1.1b) | 0 | 2 (1.1, too big, split into 1.1a and 1.1b; 1.2b, on try 2) |
+| 2 (tasks 1.1a, 1.2a) | 1 (task 1.1b) | 0 | 2 (1.1, too big, split into 1.1a and 1.1b; 1.2b, on try 3) |
 
 Measured on the storage engine:
 
@@ -91,6 +92,8 @@ while p != 0:
 Told only that this was slow, it changed the file format, kept a set of page numbers in memory and checked the list for damage when a file is opened: `if page_no in self._free_set`.
 
 **Good: the write-ahead log worked on the first try.** A commit writes only what changed, also for the list of free pages, and needs one sync to disk. A transaction may be much bigger than the memory limit: pages that do not fit wait in the log.
+
+**Good: it can throw away its own design.** When its first crash recovery failed, it did not patch it. It wrote a test that showed the failure, replaced the design with a simpler one, and went from 1 bad run in 4 to 1 in about 5,000.
 
 **Mistake: big pieces of code before the first run.** In try 1 it threw away two broken drafts of the B+tree and had no tests when time ran out. One bug from that try would have shown up the first time a file was closed. The function returned one number, and the caller expected two:
 

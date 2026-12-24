@@ -26,6 +26,14 @@ Record types:
                only the operations of THIS transaction are logged, never
                the whole list.
     REC_COMMIT payload = u32 sequence number. Ends a transaction.
+    REC_FREE   payload = u32 page_count + u32 n + n x u32 free page
+               numbers (the whole LIFO free stack). A checkpoint appends
+               one at its start and syncs it before it touches the main
+               file: it is the free-list base the logged transactions
+               depend on, so a crash that tore the main file's header
+               and free area still leaves a base to replay from. It is
+               cut away when the checkpoint finishes; it is never a
+               transaction.
 
 Recovery (Pager open) scans records from offset 0. A transaction is
 complete only when its REC_COMMIT is intact; PAGE/META records of an
@@ -45,6 +53,7 @@ REC_HDR = 12          # type(4) + length(4) + crc(4)
 REC_PAGE = 1
 REC_META = 2
 REC_COMMIT = 3
+REC_FREE = 4
 
 OP_FREE = 0
 OP_ALLOC_POP = 1
@@ -108,73 +117,54 @@ def crc_ok(hdr_buf, payload, crc):
 
 
 # ---------------------------------------------------------------------------
-# The free-list snapshot: a small sidecar file, NOT part of the log.
+# The FREECOPY record: the free-list base of the log's transactions.
 #
-# After every checkpoint the pager writes the whole free list (plus the
-# page count and the commit sequence) to `<db path>-free.<slot>`, the slot
-# alternating between 0 and 1, and syncs it. The previous generation stays
-# in the other slot, so a torn or lost write can never destroy the newest
-# complete snapshot. Recovery uses it as its base state whenever the main
-# file's own metadata (header, free-list area) cannot be trusted - which is
-# exactly the situation a crash mid-checkpoint can leave it in.
+# At the start of every checkpoint the pager appends one REC_FREE record
+# (the whole LIFO free stack plus the page count it belongs to) to the
+# log and syncs it BEFORE it touches the main file. The record is the
+# base the logged transactions are replayed onto when a crash tore the
+# main file's header and free-list area (a crash mid-checkpoint): those
+# two live in the main file and can be lost or torn write by write, but
+# the log - untouched by the checkpoint's main-file writes - still holds
+# this synced record. When the checkpoint finishes, the log is cut to
+# zero and the record is gone; between checkpoints the log holds only
+# transactions, so a small commit stays small even with tens of thousands
+# of free pages.
 #
-# Record layout (the whole file is one record):
+# Payload layout:
 #
 #     offset  size  field
-#     0       8     magic b"MINIFREE"
-#     8       4     generation (u32), increasing per checkpoint
-#     12      4     commit sequence (u32): every transaction with a lower
-#                   sequence number is included in this snapshot
-#     16      4     page_count (u32)
-#     20      4     n_free (u32)
-#     24      4*n   the free page numbers, LIFO order
-#     ...     4     CRC32 over everything before it
+#     0       4     page_count (u32) the stack belongs to
+#     4       4     n (u32)
+#     8       4*n   the free page numbers, LIFO order
 
-FREE_SNAPSHOT_MAGIC = b"MINIFREE"   # exactly 8 bytes
-FREE_SNAPSHOT_HDR = 24
+FREE_COPY_HDR = 8
 
 
-def free_path(db_path, slot):
-    return "%s-free.%d" % (db_path, slot)
-
-
-def free_snapshot_record(gen, seq, page_count, stack):
-    body = bytearray(FREE_SNAPSHOT_MAGIC)
-    for v in (gen, seq, page_count, len(stack)):
-        body += v.to_bytes(4, "little")
+def free_copy_record(page_count, stack):
+    """The REC_FREE record carrying the whole free stack."""
+    body = [page_count.to_bytes(4, "little"), len(stack).to_bytes(4, "little")]
     for pno in stack:
-        body += pno.to_bytes(4, "little")
-    crc = zlib.crc32(bytes(body)) & 0xFFFFFFFF
-    return bytes(body) + crc.to_bytes(4, "little")
+        body.append(pno.to_bytes(4, "little"))
+    return _frame(REC_FREE, b"".join(body))
 
 
-def parse_free_snapshot(buf):
-    """(gen, seq, page_count, stack) from a snapshot file's content, or
-    None when it is missing, short, damaged or impossible. A None means
-    "no usable snapshot"; the caller falls back to the other slot or to
-    the state a brand-new file has (one page, no free pages)."""
-    if len(buf) < FREE_SNAPSHOT_HDR + 4:
+def parse_free_copy(payload):
+    """(page_count, stack) from a REC_FREE payload, or None when the
+    payload is short, damaged or impossible (a page out of range, a page
+    twice, a wrong count)."""
+    if len(payload) < FREE_COPY_HDR:
         return None
-    if buf[0:8] != FREE_SNAPSHOT_MAGIC:
+    page_count = int.from_bytes(payload[0:4], "little")
+    n = int.from_bytes(payload[4:8], "little")
+    if page_count < 1 or len(payload) != FREE_COPY_HDR + 4 * n:
         return None
-    n = int.from_bytes(buf[20:24], "little")
-    if len(buf) != FREE_SNAPSHOT_HDR + 4 * n + 4:
-        return None
-    body = buf[:-4]
-    crc = int.from_bytes(buf[-4:], "little")
-    if (zlib.crc32(body) & 0xFFFFFFFF) != crc:
-        return None
-    gen = int.from_bytes(buf[8:12], "little")
-    seq = int.from_bytes(buf[12:16], "little")
-    page_count = int.from_bytes(buf[16:20], "little")
-    if page_count < 1:
-        return None
-    stack = [int.from_bytes(buf[FREE_SNAPSHOT_HDR + 4 * i:
-                                FREE_SNAPSHOT_HDR + 4 * i + 4], "little")
+    stack = [int.from_bytes(payload[FREE_COPY_HDR + 4 * i:
+                                    FREE_COPY_HDR + 4 * i + 4], "little")
              for i in range(n)]
     seen = set()
     for pno in stack:
         if pno < 1 or pno >= page_count or pno in seen:
             return None
         seen.add(pno)
-    return gen, seq, page_count, stack
+    return page_count, stack

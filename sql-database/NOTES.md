@@ -25,7 +25,8 @@ handed out.
 
 Every change runs in a transaction; the log file `<path>-wal` is the only
 place uncommitted (and not-yet-checkpointed) state lives. Between
-checkpoints the main file is not changed at all.
+checkpoints the main file is not changed at all. The database is the
+main file and the log - no sidecar file holds data.
 
 Log format: a sequence of records, each a 12-byte header (type u32,
 payload length u32, CRC32 over header+payload) plus the payload.
@@ -38,41 +39,56 @@ payload length u32, CRC32 over header+payload) plus the payload.
   logged, never the whole list, so a small transaction stays cheap even
   with 50,000 free pages in the file.
 - COMMIT: u32 sequence number. Ends a transaction.
+- FREE: u32 page_count + u32 n + n x u32 page numbers - the whole LIFO
+  free stack. A checkpoint appends one at its start (step [0] below) and
+  syncs it BEFORE it touches the main file; it is the base the log's
+  transactions replay onto when a crash tore the main file. It is cut
+  away when the checkpoint finishes, so between checkpoints the log
+  holds transactions only and a small commit stays small. It is never a
+  transaction.
 
 Pager: a change without `begin()` starts an implicit transaction (older
 tests keep working); `commit()` ends it, too; `close()` commits an
 implicit and rolls back an explicit transaction. A dirty page is logged
 where it is: cache eviction spills it into its log record, `commit()`
-flushes the rest, then writes META + COMMIT and syncs the log once (so
-one sync per commit without a checkpoint). A transaction may be far
-bigger than the cache; only a page-number -> log-position index lives in
-memory. `rollback()` cuts the log back to its savepoint and undoes the
-free-list operations in memory (newest first), so trees that existed
-before `begin()` keep working. Reads go cache -> this transaction's
-record -> newest committed record -> main file.
+flushes the rest, then writes META + COMMIT and syncs the log - unless
+an automatic checkpoint is due, whose step [0] syncs the log anyway (so
+a commit costs one sync, or three with a checkpoint: [0], the main sync,
+the cut sync). A transaction may be far bigger than the cache; only a
+page-number -> log-position index lives in memory. `rollback()` cuts the
+log back to its savepoint and undoes the free-list operations in memory
+(newest first), so trees that existed before `begin()` keep working.
+Reads go cache -> this transaction's record -> newest committed record
+-> main file.
 
 Checkpoint (`checkpoint()`, automatically after a commit when the log
-holds at least `wal_autocheckpoint` pages - 0 = never - and at `close()`):
-copy every logged page into the main file, extend it to the committed
-page count, rewrite the free-list area (with its CRC) and the header
-(with area_crc, ckpt_seq = the next commit sequence, and the block CRC),
-sync the main file, then write the free-list snapshot (below) and sync
-it, and finally cut the log to zero. This is what keeps the log from
-growing for ever with many small transactions. The order matters for
-crash safety: the main file is whole on disk before the snapshot exists,
-and the log still holds every checkpointed commit until the snapshot is
-safe.
+holds at least `wal_autocheckpoint` pages - 0 = never - and at
+`close()`), in this order:
+- [0] read the base (page count + the whole free stack) from the main
+  file - unchanged since the last checkpoint, so its header and
+  free-list area hold exactly the base the log's transactions depend on
+  (after a lenient recovery the base is the FREECOPY record recovery
+  used) - append it as a FREE record and sync the log;
+- [1] copy every logged page into the main file, extend it to the
+  committed page count, rewrite the free-list area (with its CRC) and
+  the header (with area_crc, ckpt_seq = the next commit sequence, and
+  the block CRC), and sync the main file;
+- [3] cut the log to zero and sync the log. The sync matters: the next
+  transaction appends at offset 0, and a cut a crash lost would leave
+  old records behind that new bytes could glue onto.
+This is what keeps the log from growing for ever with many small
+transactions.
 
 Opening replays the log: a transaction is applied only when its COMMIT
 record is intact; an incomplete transaction (records without a COMMIT) or
-any damaged tail (bad CRC, short read, impossible length) ends the replay
-and is cut away, so recovery never hangs and never trusts a torn record.
-The free-list ops replay onto the base list with a running page count
-(growths are consecutive from there), which re-verifies every operation.
-A commit whose sequence is below the threshold is already in the main
-file and is cut away without being replayed.
+any damaged tail (bad CRC, short read, impossible length) ends the
+replay and is cut away, so recovery never hangs and never trusts a torn
+record. The free-list ops replay onto the base list with a running page
+count (growths are consecutive from there), which re-verifies every
+operation. A commit whose sequence is below the threshold is already in
+the main file and is cut away without being replayed.
 
-## Crash safety (task 1.2b)
+## Crash safety (task 1.2b, reworked for the two-file rule)
 
 Power-loss model: every write or truncate since the last sync of that
 file may be lost, kept, kept in part (torn) and in any order - during
@@ -80,56 +96,58 @@ commit, checkpoint, close, recovery, anywhere. After a crash, opening
 gives exactly the state after the last completed commit (or, for a crash
 inside commit(), before or after that one - never a mix).
 
-Free-list snapshot: after every checkpoint sync, the whole free list
-(page count, commit sequence, the LIFO stack, CRC32) goes to the sidecar
-file `<path>-free.<slot>`, the slot alternating 0/1 per checkpoint
-(generation inside the record). The previous generation stays in the
-other slot, so a torn or lost write can never destroy the newest
-complete snapshot. The snapshot is the recovery base when the main
-file's own metadata cannot be trusted, and it carries the commit
-sequence, so commit numbering never restarts after a crash (a reused
-sequence number would make recovery skip live transactions).
+The base state (page count + free list) lives in the main file's header
+and free-list area, rewritten at every checkpoint. A crash mid-checkpoint
+can tear them write by write - and a valid, NEW header block does not
+prove the pages are in the file either (every write may be kept or lost
+on its own). So the log carries its own base: step [0] syncs a FREE
+record with the whole free stack before the main file is touched. While
+that record is in the log, the main file's metadata is never trusted.
 
-Two opening modes, decided by the log:
-- log empty (strict): the main file is trusted and must be whole - the
-  header block CRC, the area CRC over the free-list pages, the file size
-  matching page_count. Anything else raises DatabaseError (a cleanly
-  closed file has no log content, so a damaged main file is real
-  damage, not a crash).
-- log non-empty (lenient): a crash may have left the main file in any
-  state, so nothing in it is trusted except magic and page_size (both
-  write-invariant). The base state is the newest valid snapshot (or the
-  state of a brand-new file when there is none: one page, no free
-  pages), the threshold is the snapshot's commit sequence, and every
-  complete commit at or above it is replayed; older ones are already in
-  the main file and are cut away. Pages the log does not carry are read
-  from the main file; a page the committed state needs that neither the
-  file nor the log holds raises DatabaseError.
+Opening decides by what the log scan found:
+- a FREE record in the trusted part of the log (lenient): the base is
+  that record; every complete commit of the log is replayed onto it
+  (threshold 0). The log is kept (only the untrusted tail after the last
+  needed record is cut), because it holds the only copy of the base
+  until the next checkpoint repairs the main file - that checkpoint
+  copies the logged pages, rewrites area and header, and cuts the log.
+- no FREE record (strict): the main file was not torn by an unfinished
+  checkpoint ([1] only runs after [0] synced, and the FREE record only
+  leaves the log at [3], after the main sync), so the main file is the
+  base. Its header block CRC, the area CRC over the free-list pages and
+  the file size matching page_count must verify; with an empty log
+  anything else raises DatabaseError (a cleanly closed file has no log
+  content, so a damaged main file is real damage, not a crash). The
+  header's ckpt_seq is the replay threshold: commits below it are
+  already in the main file and are cut away without being replayed.
+  Pages the log does not carry are read from the main file; a live page
+  the file does not reach and the log does not hold raises
+  DatabaseError.
 
 Why every crash window is safe:
 - mid-commit: the COMMIT record is the commit point. Torn or lost
   records mean the transaction is incomplete and is cut away; in-place
   page updates only ever touch records of the CURRENT transaction, so a
   torn update can at worst invalidate uncommitted data.
-- mid-checkpoint before the main sync: the main file may be torn or
-  stale, but the log still holds every checkpointed commit and the
-  snapshot still holds the previous generation. Recovery replays from
-  the snapshot, and the half-finished checkpoint's snapshot was never
-  written (it comes after the sync).
-- mid-checkpoint after the main sync: the main file is whole; the log
-  may still hold the checkpointed commits, and their sequence numbers
-  are below the snapshot's, so recovery skips them instead of replaying
-  them twice.
+- mid-checkpoint before the main sync ([0] and [1]): the main file may
+  be torn or stale, but the log still holds every transaction and -
+  because [0] synced it before the main file was touched - the FREE
+  record with the base they replay onto. A FREE record lost or torn in
+  [0] itself means [1] never ran, so the main file is untouched and the
+  strict base is sound.
+- mid-checkpoint after the main sync ([3]): the main file is whole; the
+  log may still hold the checkpointed transactions, and the header's
+  ckpt_seq says so - recovery skips them instead of replaying them
+  twice. The cut is synced before the next append; a lost cut before
+  the sync is idempotent (the next open cuts again).
 - mid-recovery: the recovery cut is idempotent - a lost cut just means
-  the next open cuts again; the damaged tail was never trusted.
-- the snapshot write itself is the newest generation in one slot while
-  the other slot keeps the previous one; recovery takes the newest
-  valid generation, so a torn snapshot write loses nothing.
+  the next open cuts again; the damaged tail was never trusted. In
+  lenient mode the log is not cut at all past the FREE record.
 
 Locking: `Pager.__init__` takes the exclusive vfs lock on the database
 file (sidecar `<path>.minidb.lock`, released when the owner closes or
-dies); a second open in this process or another raises
-`DatabaseLocked` (a `DatabaseError`).
+dies; the lock file holds no data); a second open in this process or
+another raises `DatabaseLocked` (a `DatabaseError`).
 
 Bug fixed in the earlier layer: `close()` used to cut the log to zero
 even when committing or checkpointing had just failed, which could

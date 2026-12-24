@@ -54,26 +54,72 @@ checkpoints.
 
 Crash safety
 ------------
-A checkpoint runs in this order: the logged pages, the file extension, the
-free-list area and the header go into the main file; the main file is
-synced; then the whole free list (page count, commit sequence, the stack)
-is written to a sidecar snapshot file `<path>-free.<slot>` (the slot
-alternates, so the previous generation survives a torn write) and synced;
-finally the log is cut to zero.
+The database is the main file and the log - no side files hold data. The
+two together must always determine the state after the last completed
+commit, however a crash tore, lost or kept the unsynced writes of either.
 
-Opening distinguishes two worlds by the log:
-- the log is empty: the main file is trusted completely. The header block
-  carries a CRC, the free-list area a CRC of its own, and the file size
-  must match the page count; anything else raises DatabaseError.
-- the log holds records: a crash may have left the main file in any state
-  (writes kept, lost or torn, in any order), so nothing in it is trusted
-  except the page_size (its bytes never change). The base state comes
-  from the newest valid snapshot (or from the state of a brand-new file),
-  and every complete commit of the log with a sequence number at or above
-  the snapshot's is replayed on top. Commit records below the snapshot's
-  sequence are already in the main file and are cut away, never replayed.
-  Pages the log does not carry are read from the main file; every page it
-  must have but neither the file nor the log holds raises DatabaseError.
+A checkpoint runs in this order:
+  [0] append a FREECOPY record - the whole free-list base (page count and
+      stack) the log's transactions depend on, read from the main file,
+      which has not changed since the last checkpoint - to the log and
+      sync the log;
+  [1] copy every logged page into the main file, extend it to the
+      committed page count, rewrite the free-list area and the header
+      (with area_crc, ckpt_seq and the block CRC), and sync the main
+      file;
+  [3] cut the log to zero and sync the log - the next transaction
+      appends at offset 0, and a cut a crash lost would leave old
+      records behind that new bytes could glue onto.
+When an automatic checkpoint is due, commit() skips its own log sync
+(the [0] sync flushes the records anyway), so a commit costs one sync,
+or three with a checkpoint ([0], the main sync, the cut sync). The
+FREECOPY record only lives inside the checkpoint: after it the log is
+empty again, so a small commit stays small even with tens of thousands
+of free pages.
+
+Why every crash window is safe (power-loss model: every write or
+truncate since the last sync of that file may be lost, kept, kept in part
+and in any order):
+- mid-commit: the COMMIT record is the commit point. Torn or lost records
+  mean the transaction is incomplete and is cut away; in-place page
+  updates only ever touch records of the CURRENT transaction, so a torn
+  update can at worst invalidate uncommitted data.
+- mid-checkpoint before the main sync ([0] and [1]): the main file may be
+  torn or stale, but the log still holds every transaction and - because
+  [0] synced it before the main file was touched - the FREECOPY record
+  with the base they replay onto. Recovery therefore never needs the
+  main file's metadata in this window.
+- mid-checkpoint after the main sync ([3]): the main file is whole; the
+  log may still hold the checkpointed transactions, and the header's
+  ckpt_seq says so - recovery skips them instead of replaying them
+  twice. A lost cut just means the next open cuts again (idempotent).
+- mid-recovery: the recovery cut is idempotent - a lost cut just means
+  the next open cuts again; the damaged tail was never trusted. When the
+  base came from the log's FREECOPY record (the main file was torn), the
+  log is NOT cut: it holds the only copy of the base until the next
+  checkpoint repairs the main file.
+
+Opening distinguishes the worlds by what the log scan found:
+- a FREECOPY record in the trusted part of the log: the base is that
+  record and every complete commit of the log is replayed onto it. A
+  crash mid-checkpoint may have torn the main file write by write - and
+  a valid, NEW header block does not prove the pages are in it (every
+  write may be kept or lost on its own) - so while the record is in the
+  log the main file's metadata is never trusted. The log is kept (only
+  its untrusted tail is cut): it holds the only copy of the base until
+  the next checkpoint repairs the main file.
+- no FREECOPY record: [1] only runs after [0] synced, and the record
+  only leaves the log at [3] - after the main sync - so the main file
+  was not torn by an unfinished checkpoint and is the base. Its header
+  block CRC, the area CRC over the free-list pages and the file size
+  matching the page count must verify; the header's ckpt_seq says which
+  logged commits are already in it. With an empty log the file must be
+  whole this way; anything else raises DatabaseError. Without a FREE
+  record and without a verifiable main file the file is damaged beyond
+  repair and DatabaseError is raised.
+  Pages the log does not carry are read from the main file (pages the
+  checkpoint did not rewrite are untouched by it); a live page that
+  neither the file nor the log holds raises DatabaseError.
 
 - A change (write, allocate, free) without begin() starts an implicit
   transaction; commit() ends it, too. begin() inside a transaction, and
@@ -94,8 +140,6 @@ Opening distinguishes two worlds by the log:
   rewritten, and the log starts over. checkpoint() does the same on
   demand; close() commits an implicit transaction, rolls back an explicit
   one, checkpoints and leaves no log content behind.
-- Opening a file replays the log: every complete transaction is applied,
-  an incomplete or damaged tail is cut away (see wal.py).
 
 Cache
 -----
@@ -122,7 +166,6 @@ OFF_FREE_COUNT = 20
 OFF_AREA_CRC = 24
 OFF_CKPT_SEQ = 28
 OFF_HDR_CRC = 32
-FREE_SLOTS = 2             # snapshot files `<path>-free.0` and `.1`
 # a free-list area page stores the next area page in its first 4 bytes,
 # then the array of free page numbers
 FREE_NEXT_OFF = 0
@@ -234,9 +277,10 @@ class Pager:
         self._wal_page_count = 0       # PAGE records in the log
         self._commit_seq = 0
         # recovery state
-        self._recovery_lenient = False  # the log decided the base state
         self._replay_threshold = 0      # commits below this are in the file
-        self._free_gen = 0              # checkpoint counter (snapshot slots)
+        self._recovery_base = None      # (page_count, stack) from the log's
+        #                                    FREECOPY record, when the main
+        #                                    file's own metadata was torn
         # transaction state
         self._tx_active = None   # None | "implicit" | "explicit"
         self._tx_records = {}    # page -> log offset, this transaction only
@@ -288,12 +332,12 @@ class Pager:
         size = self._file.size()
         if size == 0:
             # new file: write the header page. A log that exists next to a
-            # brand-new main file is stray content and stays unplayed.
+            # brand-new main file is stray content: it is ignored here and
+            # cut away at close().
             self._page_count = 1
             self._write_header_page(0)
             self._file.sync()
             self._stats["writes"] += 1
-            self._probe_snapshot()
             return
         head = self._file.read_at(0, HDR_BLOCK)
         if len(head) < HDR_BLOCK or head[0:8] != MAGIC:
@@ -305,16 +349,7 @@ class Pager:
             raise DatabaseError("bad page_size in file header")
         self._page_size = ps  # an existing file keeps its own page size
         try:
-            self._probe_snapshot()
-            if self._log_size() > 0:
-                # a crash may have left the main file in any state; the
-                # log and the snapshot decide everything (see the module
-                # docstring, "Crash safety")
-                self._recovery_lenient = True
-                self._open_lenient()
-            else:
-                self._open_strict(head, size)
-            self._replay_wal()
+            self._open_recovery(head, size)
         except DatabaseError:
             self._file.close()
             if self._log_fh is not None:
@@ -330,14 +365,80 @@ class Pager:
         self._log_fh = self._vfs.open(self._wal_path)
         return self._log_fh.size()
 
+    def _open_recovery(self, head, size):
+        """Decide the base state, replay the log, cut it.
+
+        A FREECOPY record in the trusted part of the log means the main
+        file may have been torn by an unfinished checkpoint, so the base
+        is that record and every complete commit of the log is replayed
+        onto it. Without one, the main file was not touched by an
+        unfinished checkpoint and is the base (its header CRC, area CRC
+        and file size must verify). With an empty log the main file must
+        be whole - a cleanly closed file has no log content, so anything
+        else is real damage.
+        """
+        log_size = self._log_size()
+        if log_size == 0:
+            self._open_strict(head, size)
+            self._replay_threshold = 0
+            return
+        # scan the log: complete transactions, the FREECOPY record (if
+        # any) and the end of the last complete transaction
+        txs, free_copy, free_copy_end, good_end = self._scan_log()
+        if free_copy is not None:
+            # The log holds the base of its own transactions. A checkpoint
+            # syncs this record BEFORE it touches the main file, so while
+            # it is in the log the main file may be torn write by write -
+            # and a valid, new header block does not prove the pages are
+            # in it (every write may be kept or lost on its own). The
+            # main file's metadata is therefore never trusted while a
+            # FREECOPY record is in the log.
+            self._open_lenient(free_copy)
+            self._apply_txs(txs)
+            # The log is kept: it holds the only copy of the base until
+            # the next checkpoint repairs the main file. Only the
+            # untrusted tail after the last thing recovery needs is cut
+            # away, so later appends cannot strand trusted records
+            # behind garbage.
+            self._cut_log(max(good_end, free_copy_end))
+            return
+        if self._header_ok(head):
+            try:
+                self._load_base(head, size)
+                self._replay_threshold = _u32(head, OFF_CKPT_SEQ)
+                self._commit_seq = max(self._commit_seq,
+                                       self._replay_threshold)
+                self._apply_txs(txs)
+                self._cut_log(good_end)
+                return
+            except DatabaseError:
+                pass  # the main file does not verify and the log holds
+        #                    no base: damaged beyond repair
+        raise DatabaseError(
+            "damaged database: the file header and the free list are "
+            "unusable and the log holds no free-list copy")
+
+    def _header_ok(self, head):
+        crc = int.from_bytes(head[OFF_HDR_CRC:OFF_HDR_CRC + 4], "little")
+        return (zlib.crc32(bytes(head[:OFF_HDR_CRC])) & 0xFFFFFFFF) == crc
+
     def _open_strict(self, head, size):
         """No log content: the main file is trusted and must be whole."""
+        self._load_base(head, size)
+        self._replay_threshold = 0
+        # the log is empty: no commit happened since the last checkpoint,
+        # so the commit counter is exactly the header's sequence - the
+        # next transaction must not reuse an old sequence number
+        self._commit_seq = _u32(head, OFF_CKPT_SEQ)
+
+    def _load_base(self, head, size):
+        """Load page_count and the free list from the main file's header
+        and free-list area; raise DatabaseError on anything broken."""
         if size % self._page_size != 0:
             raise DatabaseError(
                 "file size %d is not a multiple of page_size %d"
                 % (size, self._page_size))
-        crc = int.from_bytes(head[OFF_HDR_CRC:OFF_HDR_CRC + 4], "little")
-        if (zlib.crc32(bytes(head[:OFF_HDR_CRC])) & 0xFFFFFFFF) != crc:
+        if not self._header_ok(head):
             raise DatabaseError("the file header is damaged")
         self._page_count = _u32(head, OFF_PAGE_COUNT)
         free_head = _u32(head, OFF_FREE_HEAD)
@@ -354,67 +455,170 @@ class Pager:
             raise DatabaseError(
                 "free_count %d exceeds the number of user pages" % free_total)
         self._load_free_list(free_head, free_total, self._area_crc)
-        self._replay_threshold = 0
-        # the log is empty: no commit happened since the last checkpoint,
-        # so the commit counter is exactly the snapshot's sequence - the
-        # next transaction must not reuse an old sequence number
-        self._commit_seq = self._snap_best[1] if self._snap_best else 0
 
-    def _open_lenient(self):
-        """The log holds records: rebuild the base state from the newest
-        valid snapshot (or from the state of a brand-new file). The header
-        fields may be from a checkpoint that never finished, so only the
-        page_size - which never changes - is taken from it."""
-        snap = self._snap_best
-        if snap is not None:
-            _gen, seq, count, stack = snap
-            self._page_count = count
-            self._free_stack = list(stack)
-            self._free_set = set(stack)
-            self._replay_threshold = seq
-            self._commit_seq = seq   # numbering continues across sessions
-        else:
-            self._page_count = 1
-            self._free_stack = []
-            self._free_set = set()
-            self._replay_threshold = 0
+    def _open_lenient(self, free_copy):
+        """The main file's metadata cannot be trusted (a crash mid-
+        checkpoint may have torn it): the base state is the FREECOPY
+        record the log holds, and every complete commit of the log is
+        replayed onto it."""
+        page_count, stack = free_copy
+        self._page_count = page_count
+        self._free_stack = list(stack)
+        self._free_set = set(stack)
+        self._replay_threshold = 0
         self._area_crc = 0
         self._ckpt_seq = 0
+        # the next checkpoint's FREECOPY record must carry the base of the
+        # log's transactions, which is this record's state (the main file
+        # is torn and cannot be read for it)
+        self._recovery_base = (page_count, list(stack))
 
-    def _probe_snapshot(self):
-        """The newest valid snapshot, if any: (gen, seq, page_count,
-        stack). Its generation continues across sessions (slots never
-        repeat a generation) and its sequence number is where a new
-        session's commit numbering resumes when the log is empty."""
-        best = None
-        for slot in range(FREE_SLOTS):
-            path = wal.free_path(self.path, slot)
-            if not self._vfs.exists(path):
-                continue
-            fh = self._vfs.open(path)
-            try:
-                buf = fh.read_at(0, fh.size())
-            finally:
-                fh.close()
-            snap = wal.parse_free_snapshot(buf)
-            if snap is not None and (best is None or snap[0] > best[0]):
-                best = snap
-        self._snap_best = best
-        self._free_gen = best[0] if best is not None else 0
+    def _scan_log(self):
+        """Scan the log from offset 0. Return (transactions, free_copy,
+        free_copy_end, good_end): every complete transaction as (seq,
+        [(log offset, page)], [(kind, page)], page_count_or_None), the
+        first intact REC_FREE record's (page_count, stack) or None, the
+        offset after that record, and the offset of the end of the last
+        complete transaction. An incomplete transaction or a damaged
+        record ends the scan; nothing after the damage is trusted."""
+        if self._log_fh is None:
+            return [], None, 0, 0
+        lf = self._log_fh
+        size = lf.size()
+        txs = []
+        free_copy = None
+        free_copy_end = 0
+        good_end = 0
+        off = 0
+        cur_positions = []
+        cur_ops = []
+        cur_count = None
+        while off < size:
+            hdr = lf.read_at(off, wal.REC_HDR)
+            parsed = wal.parse_header(hdr)
+            if parsed is None:
+                break  # the log ends mid-record
+            rtype, plen, crc = parsed
+            if rtype == wal.REC_PAGE:
+                if plen != 4 + self._page_size:
+                    break  # damaged: a page record holds exactly one page
+            elif rtype == wal.REC_COMMIT:
+                if plen != 4:
+                    break
+            elif rtype == wal.REC_META:
+                if plen < 8 or (plen - 8) % 8:
+                    break
+            elif rtype == wal.REC_FREE:
+                if plen < wal.FREE_COPY_HDR:
+                    break
+            else:
+                break  # unknown record type
+            payload = lf.read_at(off + wal.REC_HDR, plen)
+            if len(payload) < plen:
+                break
+            if not wal.crc_ok(hdr, payload, crc):
+                break  # damaged record: nothing after it can be trusted
+            end = off + wal.REC_HDR + plen
+            if rtype == wal.REC_PAGE:
+                cur_positions.append((off, _u32(payload, REC_PAGE_NO_OFF)))
+            elif rtype == wal.REC_META:
+                n_ops = _u32(payload, 4)
+                if 8 + 8 * n_ops != plen:
+                    break
+                ops = []
+                bad = False
+                for i in range(n_ops):
+                    kind = _u32(payload, 12 + 8 * i)
+                    if kind not in (wal.OP_FREE, wal.OP_ALLOC_POP,
+                                    wal.OP_ALLOC_GROW):
+                        bad = True
+                        break
+                    ops.append((kind, _u32(payload, 8 + 8 * i)))
+                if bad:
+                    break
+                cur_ops = ops
+                cur_count = _u32(payload, 0)
+            elif rtype == wal.REC_COMMIT:
+                seq = _u32(payload, 0)
+                if seq + 1 > self._commit_seq:
+                    self._commit_seq = seq + 1
+                txs.append((seq, cur_positions, cur_ops, cur_count))
+                good_end = end
+                cur_positions = []
+                cur_ops = []
+                cur_count = None
+            else:  # REC_FREE: the base of the log's transactions
+                if free_copy is not None:
+                    break  # a second copy: damaged
+                free_copy = wal.parse_free_copy(payload)
+                if free_copy is None:
+                    break
+                free_copy_end = end
+                # the scan continues: records after the copy belong to a
+                # later transaction (only possible when a previous
+                # recovery kept this log)
+            off = end
+        return txs, free_copy, free_copy_end, good_end
 
-    def _write_free_snapshot(self):
-        """Persist the whole free list to the next snapshot slot and sync
-        it. The other slot keeps the previous generation, so this write
-        can be lost or torn without losing the base state."""
-        self._free_gen += 1
-        rec = wal.free_snapshot_record(self._free_gen, self._commit_seq,
-                                       self._page_count, self._free_stack)
-        fh = self._vfs.open(wal.free_path(self.path, self._free_gen % FREE_SLOTS))
-        try:
-            fh.write_at(0, rec)
-            fh.sync()
-        finally:
-            fh.close()
+    def _apply_txs(self, txs):
+        """Replay the complete transactions that are not yet in the main
+        file (sequence >= the threshold) onto the base state. The free-
+        list operations run against the page count the previous
+        transaction left; growths are consecutive from there and the
+        record's count is the result."""
+        count = self._page_count
+        threshold = self._replay_threshold
+        for seq, positions, ops, tx_count in txs:
+            if seq < threshold:
+                continue  # already in the main file
+            for kind, pno in ops:
+                if kind == wal.OP_FREE:
+                    if pno < 1 or pno >= count or pno in self._free_set:
+                        raise DatabaseError(
+                            "damaged log: cannot free page %d" % pno)
+                    self._free_stack.append(pno)
+                    self._free_set.add(pno)
+                elif kind == wal.OP_ALLOC_POP:
+                    if not self._free_stack or self._free_stack[-1] != pno:
+                        raise DatabaseError(
+                            "damaged log: cannot allocate page %d" % pno)
+                    self._free_stack.pop()
+                    self._free_set.discard(pno)
+                else:  # OP_ALLOC_GROW
+                    if pno != count:
+                        raise DatabaseError(
+                            "damaged log: growth to page %d" % pno)
+                    count += 1
+            if tx_count is not None:
+                if tx_count != count:
+                    raise DatabaseError(
+                        "damaged log: page_count %d does not match "
+                        "the logged operations" % tx_count)
+                self._page_count = count
+            for _po, pno in positions:
+                if pno < 1 or pno >= count:
+                    raise DatabaseError("damaged log: page %d out of range"
+                                        % pno)
+            for po, pno in positions:
+                self._wal_pos[pno] = po
+            self._wal_page_positions.extend(positions)
+            self._wal_page_count += len(positions)
+        if self._recovery_base is not None:
+            # lenient mode: every page the committed state needs but the
+            # (possibly torn) main file does not reach must come from the
+            # log; free pages need no content
+            have = self._file.size() // self._page_size
+            for pno in range(have, self._page_count):
+                if pno not in self._free_set and pno not in self._wal_pos:
+                    raise DatabaseError(
+                        "page %d is missing from the file and the log"
+                        % pno)
+
+    def _cut_log(self, good_end):
+        """Cut the log back to the end of the last complete transaction."""
+        if self._log_fh is not None and good_end < self._log_fh.size():
+            self._log_fh.truncate(good_end)
+        self._wal_size = good_end
 
     def close(self):
         """Commit an implicit transaction, roll back an explicit one,
@@ -476,7 +680,11 @@ class Pager:
             self._log_append(wal.meta_record(self._page_count, self._tx_ops))
             self._log_append(wal.commit_record(self._commit_seq))
             self._commit_seq += 1
-            self._log_open().sync()
+            if not self._autocheckpoint_due():
+                # when an automatic checkpoint is due, its [0] step
+                # syncs the log (records included) - syncing here too
+                # would spend a sync the budget does not have
+                self._log_open().sync()
         # the transaction's records become the committed ones
         for page_no, off in self._tx_records.items():
             self._wal_pos[page_no] = off
@@ -703,6 +911,40 @@ class Pager:
         self._free_stack = stack
         self._free_set = seen
 
+    def _read_area_stack(self, free_head, free_count):
+        """Walk the free-list area without side effects and return the
+        stack. The area was verified when the file was opened (or written
+        by this session's last checkpoint), so this only guards against a
+        loop; a broken walk raises."""
+        if free_head == 0:
+            if free_count != 0:
+                raise DatabaseError(
+                    "free_count %d but the free-list head is empty" % free_count)
+            return []
+        entries_per_page = (self._page_size - FREE_DATA_OFF) // 4
+        stack = []
+        visited = set()
+        p = free_head
+        while p != 0 and len(stack) < free_count:
+            if p in visited:
+                raise DatabaseError("loop in the free-list area")
+            visited.add(p)
+            buf = self._file.read_at(p * self._page_size, self._page_size)
+            if len(buf) < self._page_size:
+                raise DatabaseError(
+                    "short read of free-list area page %d" % p)
+            nxt = _u32(buf, FREE_NEXT_OFF)
+            for i in range(entries_per_page):
+                if len(stack) >= free_count:
+                    break
+                stack.append(_u32(buf, FREE_DATA_OFF + 4 * i))
+            p = nxt
+        if len(stack) != free_count:
+            raise DatabaseError(
+                "free list ends early: %d of %d pages found"
+                % (len(stack), free_count))
+        return stack
+
     def _write_free_area(self):
         """Persist the free stack as arrays over the free pages themselves;
         return the CRC over the area pages in chain order, for the header."""
@@ -764,131 +1006,20 @@ class Pager:
             raise DatabaseError("log record at %d holds another page" % off)
         return bytes(buf[REC_PAGE_DATA_OFF:])
 
-    def _replay_wal(self):
-        """Apply every complete transaction of the log that is not yet in
-        the main file. A commit below `self._replay_threshold` was already
-        checkpointed (a crash can leave its records in the log); applying
-        it again would double its free-list operations, so it is skipped
-        and cut away. An incomplete transaction or a damaged record ends
-        the replay, and the log is cut back to the end of the last
-        complete transaction."""
-        if self._log_fh is None:
-            return
-        lf = self._log_fh
-        size = lf.size()
-        off = 0
-        good_end = 0
-        threshold = self._replay_threshold
-        tx_positions = []   # (offset, page) of the transaction being scanned
-        tx_page_count = None
-        tx_ops = []
-        while off < size:
-            hdr = lf.read_at(off, wal.REC_HDR)
-            parsed = wal.parse_header(hdr)
-            if parsed is None:
-                break  # the log ends mid-record
-            rtype, plen, crc = parsed
-            if rtype == wal.REC_PAGE:
-                if plen != 4 + self._page_size:
-                    break  # damaged: a page record holds exactly one page
-            elif rtype == wal.REC_COMMIT:
-                if plen != 4:
-                    break
-            elif rtype == wal.REC_META:
-                if plen < 8 or (plen - 8) % 8:
-                    break
-            else:
-                break  # unknown record type
-            payload = lf.read_at(off + wal.REC_HDR, plen)
-            if len(payload) < plen:
-                break
-            if not wal.crc_ok(hdr, payload, crc):
-                break  # damaged record: nothing after it can be trusted
-            end = off + wal.REC_HDR + plen
-            if rtype == wal.REC_PAGE:
-                tx_positions.append((off, _u32(payload, REC_PAGE_NO_OFF)))
-            elif rtype == wal.REC_META:
-                tx_page_count = _u32(payload, 0)
-                n_ops = _u32(payload, 4)
-                if tx_page_count < 1 or 8 + 8 * n_ops != plen:
-                    break
-                tx_ops = []
-                bad = False
-                for i in range(n_ops):
-                    kind = _u32(payload, 12 + 8 * i)
-                    if kind not in (wal.OP_FREE, wal.OP_ALLOC_POP,
-                                    wal.OP_ALLOC_GROW):
-                        bad = True
-                        break
-                    tx_ops.append((kind, _u32(payload, 8 + 8 * i)))
-                if bad:
-                    break
-            else:  # REC_COMMIT: the transaction is complete
-                seq = _u32(payload, 0)
-                if seq + 1 > self._commit_seq:
-                    self._commit_seq = seq + 1
-                if seq >= threshold:
-                    # the free-list ops run against the page count the
-                    # previous transaction left; growths are consecutive
-                    # from there and the record's count is the result
-                    count = self._page_count
-                    for kind, pno in tx_ops:
-                        if kind == wal.OP_FREE:
-                            if pno < 1 or pno >= count \
-                                    or pno in self._free_set:
-                                raise DatabaseError(
-                                    "damaged log: cannot free page %d" % pno)
-                            self._free_stack.append(pno)
-                            self._free_set.add(pno)
-                        elif kind == wal.OP_ALLOC_POP:
-                            if not self._free_stack \
-                                    or self._free_stack[-1] != pno:
-                                raise DatabaseError(
-                                    "damaged log: cannot allocate page %d"
-                                    % pno)
-                            self._free_stack.pop()
-                            self._free_set.discard(pno)
-                        else:  # OP_ALLOC_GROW
-                            if pno != count:
-                                raise DatabaseError(
-                                    "damaged log: growth to page %d" % pno)
-                            count += 1
-                    if tx_page_count is not None:
-                        if tx_page_count != count:
-                            raise DatabaseError(
-                                "damaged log: page_count %d does not match "
-                                "the logged operations" % tx_page_count)
-                        self._page_count = count
-                    for _po, pno in tx_positions:
-                        if pno < 1 or pno >= count:
-                            raise DatabaseError(
-                                "damaged log: page %d out of range" % pno)
-                    for po, pno in tx_positions:
-                        self._wal_pos[pno] = po
-                    self._wal_page_positions.extend(tx_positions)
-                    self._wal_page_count += len(tx_positions)
-                # else: this commit is already in the main file (the
-                # snapshot's sequence says so); its records are cut away
-                # without being replayed
-                good_end = end
-                tx_positions = []
-                tx_page_count = None
-                tx_ops = []
-            off = end
-        if good_end < size:
-            # an incomplete transaction or a damaged tail: cut it away
-            lf.truncate(good_end)
-        self._wal_size = good_end
-        if self._recovery_lenient:
-            # every page the committed state needs but the main file does
-            # not reach must come from the log
-            have = self._file.size() // self._page_size
-            if have < self._page_count:
-                for pno in range(have, self._page_count):
-                    if pno not in self._wal_pos:
-                        raise DatabaseError(
-                            "page %d is missing from the file and the log"
-                            % pno)
+    def _checkpoint_base(self):
+        """(page_count, stack) at the last checkpoint - the base the log's
+        transactions replay onto. The main file has not changed since
+        that checkpoint, so its header and free-list area hold exactly
+        this base. After a lenient recovery the main file may be torn;
+        the base is then the FREECOPY record recovery used."""
+        if self._recovery_base is not None:
+            return self._recovery_base
+        head = self._file.read_at(0, HDR_BLOCK)
+        page_count = _u32(head, OFF_PAGE_COUNT)
+        free_head = _u32(head, OFF_FREE_HEAD)
+        free_count = _u32(head, OFF_FREE_COUNT)
+        stack = self._read_area_stack(free_head, free_count)
+        return (page_count, stack)
 
     def _checkpoint_inner(self):
         """Copy the log into the main file, rewrite the free-list area and
@@ -896,16 +1027,33 @@ class Pager:
         main file is not changed; a checkpoint is the only other moment it
         is written.
 
-        Order and why (task 1.2b): the main file is synced BEFORE the
-        snapshot and BEFORE the log is cut. A crash before the sync may
-        leave the main file torn or stale - then the log (still intact)
-        plus the previous snapshot rebuild everything, and the snapshot of
-        this checkpoint does not exist yet. A crash after the sync leaves
-        the main file whole; the log may still hold the checkpointed
-        commits, and their sequence numbers say so - recovery skips them
-        instead of replaying them twice."""
+        Order and why (task 1.2b):
+        [0] the FREECOPY record (the base the log's transactions depend
+            on) goes into the log and the log is synced BEFORE the main
+            file is touched. A crash in [1] may tear or stale the main
+            file write by write - the log still holds every transaction
+            and this synced record, so recovery never needs the main
+            file's metadata in that window.
+        [1] the logged pages, the file extension, the free-list area and
+            the header go into the main file; the main file is synced.
+            After it the main file is whole.
+        [3] the log is cut to zero and the log is synced. The sync
+            matters: the next transaction appends at offset 0, and a cut
+            a crash lost would leave the old records behind - new bytes
+            written over them could glue onto old ones and parse as a
+            transaction that never existed. A crash before the sync
+            leaves the checkpointed transactions in the log; the
+            header's ckpt_seq says they are in the main file, so
+            recovery skips them instead of replaying them twice. The
+            cut is idempotent."""
         if self._wal_size == 0:
             return
+        # [0] the base of the log's transactions, synced before the main
+        # file is touched
+        base_count, base_stack = self._checkpoint_base()
+        self._log_append(wal.free_copy_record(base_count, base_stack))
+        self._log_open().sync()
+        # [1] the main file
         for off, page_no in self._wal_page_positions:
             data = self._log_read(off, page_no)
             self._write_page_now(page_no, data)
@@ -917,18 +1065,25 @@ class Pager:
         area_crc = self._write_free_area()
         self._write_header_page(area_crc)
         self._file.sync()
-        self._write_free_snapshot()
+        # [3] cut the log; the cut is synced before commit() returns, so
+        # the next transaction's bytes at offset 0 cannot land on records
+        # a crash may still hold (see the docstring)
         if self._log_fh is not None:
             self._log_fh.truncate(0)
+            self._log_fh.sync()
         self._wal_pos.clear()
         self._wal_page_positions.clear()
         self._wal_page_count = 0
         self._wal_size = 0
+        self._recovery_base = None
+
+    def _autocheckpoint_due(self):
+        t = self._wal_autocheckpoint
+        return bool(t) and (self._wal_page_count >= t
+                            or self._wal_size >= t * self._page_size)
 
     def _maybe_autocheckpoint(self):
-        t = self._wal_autocheckpoint
-        if t and (self._wal_page_count >= t
-                  or self._wal_size >= t * self._page_size):
+        if self._autocheckpoint_due():
             self._checkpoint_inner()
 
     # -- disk access (all through the vfs object) ------------------------------
