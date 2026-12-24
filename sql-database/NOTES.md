@@ -10,12 +10,64 @@ images is the only place page contents live.
 
 Freed pages stay in the file and go on a free list, reused before the file
 grows. The list lives in memory as a LIFO stack of page numbers (free and
-allocate are O(1), double-free detected in O(1)); `close()` persists it as
-u32 arrays spread over the free pages themselves (first free page in the
+allocate are O(1), double-free detected in O(1)); a checkpoint persists it
+as u32 arrays spread over the free pages themselves (first free page in the
 header, bytes 0..4 of each area page = next area page, the rest = numbers).
-Opening reads and verifies the whole list (range, duplicates, count, loops);
-a broken list raises DatabaseError and never hangs. `allocate()` zero-fills
-the page in the file, so short reads cannot happen before close().
+Opening reads and verifies the whole base list (range, duplicates, count,
+loops); a broken list raises DatabaseError and never hangs. `allocate()`
+zero-fills the page in the log, so it reads as zeros from the moment it is
+handed out.
+
+## Write-ahead log and transactions (`minidb/wal.py`)
+
+Every change runs in a transaction; the log file `<path>-wal` is the only
+place uncommitted (and not-yet-checkpointed) state lives. Between
+checkpoints the main file is not changed at all.
+
+Log format: a sequence of records, each a 12-byte header (type u32,
+payload length u32, CRC32 over header+payload) plus the payload.
+- PAGE: u32 page number + the page image. A page appears at most once per
+  transaction - a later change updates the record IN PLACE (header CRC
+  refreshed), so repeated writes never grow the log.
+- META: u32 page_count + u32 n_ops + n_ops x (u32 page, u32 kind) with
+  kind = free / alloc-pop / alloc-grow: the free-list delta of the
+  transaction, in order. Only the operations of THIS transaction are
+  logged, never the whole list, so a small transaction stays cheap even
+  with 50,000 free pages in the file.
+- COMMIT: u32 sequence number. Ends a transaction.
+
+Pager: a change without `begin()` starts an implicit transaction (older
+tests keep working); `commit()` ends it, too; `close()` commits an
+implicit and rolls back an explicit transaction. A dirty page is logged
+where it is: cache eviction spills it into its log record, `commit()`
+flushes the rest, then writes META + COMMIT and syncs the log once (so
+one sync per commit without a checkpoint). A transaction may be far
+bigger than the cache; only a page-number -> log-position index lives in
+memory. `rollback()` cuts the log back to its savepoint and undoes the
+free-list operations in memory (newest first), so trees that existed
+before `begin()` keep working. Reads go cache -> this transaction's
+record -> newest committed record -> main file.
+
+Checkpoint (`checkpoint()`, automatically after a commit when the log
+holds at least `wal_autocheckpoint` pages - 0 = never - and at `close()`):
+copy every logged page into the main file, extend it to the committed
+page count, rewrite the free-list area and the header, sync, and let the
+log start over. This is what keeps the log from growing for ever with
+many small transactions.
+
+Opening replays the log: a transaction is applied only when its COMMIT
+record is intact; an incomplete transaction (records without a COMMIT) or
+any damaged tail (bad CRC, short read, impossible length) ends the replay
+and is cut away, so recovery never hangs and never trusts a torn record.
+The free-list ops replay onto the base list with a running page count
+(growths are consecutive from there), which re-verifies every operation.
+
+Crash-safety note for the next task (1.2b): in-place updates only ever
+touch records of the CURRENT transaction (unsynced until its commit), so
+a torn update can at worst invalidate uncommitted data - recovery
+discards it and keeps every earlier complete transaction. The CRC covers
+the payload, and every framing number is checked before the payload is
+trusted.
 
 ## B+tree file format (`minidb/btree.py`)
 

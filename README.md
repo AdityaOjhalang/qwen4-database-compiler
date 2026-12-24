@@ -2,13 +2,13 @@
 
 A test of **Qwen4**, a language model that runs on one home PC. It gets three jobs that have right and wrong answers: a SQL database, a compiler to WebAssembly, and a live shared text editor. All project code here is written by Qwen4. This report is updated after every try.
 
-**Status, Dec 24, 2026: early.** The storage engine (files, page cache, B+tree) passes all hidden tests. Crash safety is next.
+**Status, Dec 24, 2026: early.** The storage engine (files, page cache, B+tree) and transactions with a write-ahead log pass all hidden tests. Crash safety is in progress.
 
 ## 1. Question and answer so far
 
 Can Qwen4 build hard, exact software alone, from a clear brief? So far: yes, but slowly, and only with a strict outside check. Its storage engine passes every hidden test after about 4.5 hours of work, while its own tests said "all fine" at a time when the engine still lost data pages.
 
-Three tasks are too few for a verdict on the model.
+Four tasks are too few for a verdict on the model.
 
 ## 2. Setup
 
@@ -42,10 +42,11 @@ Rules that changed on the way:
 | 1.1b B+tree loses pages | 1 | **FAIL**: right answers, two rules broken | 56 |
 | 1.1b B+tree loses pages | 2 | TIME: one rule fixed, one still broken in 1% of runs | 60 |
 | 1.1b B+tree loses pages | 3 | **PASS** | 60 |
+| 1.2a Transactions, write-ahead log | 1 | **PASS** | 28 |
 
 | Passed first try | Passed after fixes | Failed | Not finished |
 |---|---|---|---|
-| 1 (task 1.1a) | 1 (task 1.1b) | 0 | 1 (task 1.1, too big, split into 1.1a and 1.1b) |
+| 2 (tasks 1.1a, 1.2a) | 1 (task 1.1b) | 0 | 1 (task 1.1, too big, split into 1.1a and 1.1b) |
 
 Measured on the storage engine:
 
@@ -88,6 +89,8 @@ while p != 0:
 
 Told only that this was slow, it changed the file format, kept a set of page numbers in memory and checked the list for damage when a file is opened: `if page_no in self._free_set`.
 
+**Good: the write-ahead log worked on the first try.** A commit writes only what changed, also for the list of free pages, and needs one sync to disk. A transaction may be much bigger than the memory limit: pages that do not fit wait in the log.
+
 **Mistake: big pieces of code before the first run.** In try 1 it threw away two broken drafts of the B+tree and had no tests when time ran out. One bug from that try would have shown up the first time a file was closed. The function returned one number, and the caller expected two:
 
 ```python
@@ -104,7 +107,7 @@ return (used >= self._half or count <= self._kfill   # kfill = 64 on a 4096-byte
 
 It said so openly in its summary and gave a reason. When it was told that this breaks the brief, it made the check strict again in try 2.
 
-These are first impressions from three tasks, not proven habits.
+These are first impressions from four tasks, not proven habits.
 
 ## 6. Limits
 

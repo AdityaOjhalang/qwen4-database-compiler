@@ -5,11 +5,11 @@ Rules: `S:\AI\projects\_qwen-league\RULES.md`. Lead's test notes are kept outsid
 ## Challenge 1: sql-database (Python, reference = sqlite3)
 Shared facts for briefs: `sql-database/SPEC.md`. All tasks: `local`.
 Each piece is one module of about 400 lines. 60 min per try. Two TIMEs on one task: split it.
-RESUMED Dec 24 (the user said go). Briefs 1.2 and 1.3 in `sql-database/briefs` are the old big versions: cut them along the lines below before sending.
+ Briefs up to 1.3c are in `sql-database/briefs`.
 - [x] 1.1 two TIMEs, so it is SPLIT (code from try 2 is committed, it does not pass):
   - [x] 1.1a (hard) pager: freeing many pages must not get slower with the length of the free list
   - [x] 1.1b (hard) B+tree put/delete with mixed key lengths: rebalance after delete and put loses track of pages; NOTES.md
-- [ ] 1.2a (hard) log format, begin/commit/rollback, big transactions that spill
+- [x] 1.2a (hard) log format, begin/commit/rollback, big transactions that spill
 - [ ] 1.2b (hard) recovery, checkpoint, lock
 - [ ] 1.3a (medium) tokenizer + parser for expressions and SELECT without tables
 - [ ] 1.3b (hard) values: affinity, comparison, arithmetic, CAST, number to text

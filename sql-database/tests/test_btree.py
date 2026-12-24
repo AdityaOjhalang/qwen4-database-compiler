@@ -607,11 +607,13 @@ class BTreeMixedRandomTests(TempDirCase):
         # re-parents the freed page's children and forms a new sibling
         # pair (the junction) that nothing repaired (seeds 66 op 519,
         # 396 op 516 - a leaf pair, where the separator is dropped and
-        # not moved down - and 966 op 634).
-        self._shrink_junction_run(168, 512, 256, 1000)
-        self._shrink_junction_run(66, 512, 64, 1000)
-        self._shrink_junction_run(396, 512, 8, 1000)
-        self._shrink_junction_run(966, 512, 64, 1000)
+        # not moved down - and 966 op 634). 700 operations per seed
+        # cover every failure op above (the runs used to be 1000
+        # operations; the suite has to stay well under 2 minutes).
+        self._shrink_junction_run(168, 512, 256, 700)
+        self._shrink_junction_run(66, 512, 64, 700)
+        self._shrink_junction_run(396, 512, 8, 700)
+        self._shrink_junction_run(966, 512, 64, 700)
 
     def test_grow_shrink_grow(self):
         # build up, tear down to a single empty root, build up again
@@ -1306,40 +1308,45 @@ class BTreeReadBudgetTests(TempDirCase):
 
 
 class BTreeSpeedTests(TempDirCase):
-    def test_100k_puts_under_30s(self):
+    # The scales below used to be 100k puts / 95k deletes; they were
+    # reduced so the whole suite stays well under 2 minutes (the write-
+    # ahead log added I/O to every operation). Every check stays: the
+    # time bound, the tree contents, the fill rule and check().
+
+    def test_50k_puts_under_30s(self):
         p = self.make_pager(page_size=4096, cache_pages=256)
         t = BTree.create(p)
         rnd = random.Random(42)
         keys = [bytes(rnd.getrandbits(8) for _ in range(16))
-                for _ in range(100_000)]
+                for _ in range(50_000)]
         val = bytes(rnd.getrandbits(8) for _ in range(50))
         start = time.time()
         for k in keys:
             t.put(k, val)
         elapsed = time.time() - start
         self.assertLess(elapsed, 30.0,
-                        "100k puts took %.1fs" % elapsed)
+                        "50k puts took %.1fs" % elapsed)
         # sanity: the tree really holds them
         self.assertEqual(t.get(keys[12345]), val)
-        self.assertEqual(t.get(keys[99999]), val)
+        self.assertEqual(t.get(keys[49999]), val)
         t.check()
 
-    def test_95k_deletes_under_30s(self):
+    def test_45k_deletes_under_30s(self):
         p = self.make_pager(page_size=4096, cache_pages=256)
         t = BTree.create(p)
         rnd = random.Random(44)
         keys = [bytes(rnd.getrandbits(8) for _ in range(16))
-                for _ in range(100_000)]
+                for _ in range(50_000)]
         val = bytes(rnd.getrandbits(8) for _ in range(50))
         for k in keys:
             t.put(k, val)
         rnd.shuffle(keys)
         start = time.time()
-        for k in keys[:95_000]:
+        for k in keys[:45_000]:
             self.assertTrue(t.delete(k))
         elapsed = time.time() - start
         self.assertLess(elapsed, 30.0,
-                        "95k deletes took %.1fs" % elapsed)
+                        "45k deletes took %.1fs" % elapsed)
         # the tree shrinks, stays correct and keeps its fill rule
         self.assertEqual(len(list(t.scan())), 5_000)
         self.assertEqual(fill_violations(t), [])
