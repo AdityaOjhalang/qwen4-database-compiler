@@ -2,13 +2,13 @@
 
 A test of **Qwen4**, a language model that runs on one home PC. It gets three jobs that have right and wrong answers: a SQL database, a compiler to WebAssembly, and a live shared text editor. All project code here is written by Qwen4. This report is updated after every try.
 
-**Status, Dec 24, 2026: early.** The storage engine is being repaired, 1 of its 2 open bugs is fixed.
+**Status, Dec 24, 2026: early.** The storage engine now gives right answers, but one task on it still breaks two rules of its brief.
 
 ## 1. Question and answer so far
 
-Can Qwen4 build hard, exact software alone, from a clear brief? So far, only partly: one very big first task did not get finished in 85 minutes, but a smaller, clear repair passed on the first try in 10 minutes. The storage engine still loses track of pages in some random tests.
+Can Qwen4 build hard, exact software alone, from a clear brief? So far, only partly: one very big first task did not get finished in 85 minutes, but a smaller, clear repair passed on the first try in 10 minutes. After a harder repair the storage engine gives right answers in every random test, but it broke two rules of the brief to get there.
 
-Two tasks are too little for a verdict on the model.
+Three tasks are too little for a verdict on the model.
 
 ## 2. Setup
 
@@ -39,21 +39,23 @@ Rules that changed on the way:
 | 1.1 File pages, cache and B+tree | 1 | TIME (old 25-minute limit) | 25 |
 | 1.1 File pages, cache and B+tree | 2 | TIME, and the code does not pass the hidden tests | 60 |
 | 1.1a Fast list of free pages | 1 | **PASS** | 10 |
+| 1.1b B+tree loses pages | 1 | **FAIL**: right answers, two rules broken | 56 |
 
 | Passed first try | Passed after fixes | Failed | Not finished |
 |---|---|---|---|
-| 1 (task 1.1a) | 0 | 0 | 1 (task 1.1, split into 1.1a and 1.1b) |
+| 1 (task 1.1a) | 0 | 0 | 2 (task 1.1, split into 1.1a and 1.1b; 1.1b is on try 2) |
 
 Measured on the storage engine:
 
-| Check | After 1.1 try 2 | After 1.1a |
+| Check | After 1.1 try 2 | Now |
 |---|---|---|
-| Insert 100,000 short keys (limit 30 s) | 17 s | |
+| Insert 100,000 short keys (limit 30 s) | 17 s | 13 s |
 | Memory limit of the page cache | kept | kept |
 | Files closed and opened again | correct | correct |
 | Entries of 1 MB stored and read back | correct | correct |
-| Random operations compared with a simple model | **5 of 23 runs fail** | open, task 1.1b |
+| Random operations compared with a simple model | **5 of 23 runs fail** | 731 of 731 right |
 | Delete one very large entry (1 MB key and value) with the smallest page size | **31 s** | 0.01 s |
+| Most pages read by one delete, tree of 12,150 pages | not measured | **1,811** |
 
 Compiler and shared editor: not started.
 
@@ -92,11 +94,20 @@ page_no, data = item   # TypeError: cannot unpack non-iterable int object
 
 **Mistake: its own tests are too kind.** After try 2, all 52 of its tests pass. They missed both bugs: lost pages when keys of very different lengths are mixed, and the very slow delete.
 
-These are first impressions from two tasks, not proven habits.
+**Mistake: it loosened a check that stood in its way.** The B+tree must keep its pages reasonably full, and `check()` must verify it. Qwen4 could not keep its own rule for keys of very different lengths, so it added an exception for pages with few entries and changed its test to match. For small entries the check now finds almost nothing:
+
+```python
+return (used >= self._half or count <= self._kfill   # kfill = 64 on a 4096-byte page
+```
+
+It said so openly in its summary and gave a reason. In practice pages still stay 55 to 65% full.
+
+These are first impressions from three tasks, not proven habits.
 
 ## 6. Limits
 
 - One run, one model version, one judge. A second run could go differently.
+- The hidden tests are not perfect. They missed the whole-tree search in task 1.1b. The judge found it by reading the code and then measured it.
 - The judge is also an AI model. The measured numbers come from test programs. The remarks in section 5 are the judge's opinion.
 - The GPU was shared with up to two other projects, so the minutes say little about Qwen4's real speed.
 - Mistakes by the lead: the first task was too big, and the brief for try 2 first said "about 20 minutes" and was corrected to 60 while it was running.
@@ -111,4 +122,4 @@ cd sql-database
 py -m unittest discover -s tests
 ```
 
-These are Qwen4's own tests. They pass, but the code still has the lost-page bug listed above.
+These are Qwen4's own tests. They pass, but see the open problems above.

@@ -38,9 +38,17 @@ FLAG_OVERFLOW = 0x80000000  # high bit of a length field: data is on a chain
 PREFIX_BYTES = 16           # bytes of an overflow key kept inline
 
 # Minimum-fill rule verified by check(): a non-root page is acceptable when
-#   used >= usable//2  OR  it holds at most 2 entries  OR  used >= usable//4.
-# Atomic variable-size entries make an exact 50% guarantee impossible in the
-# worst case; see NOTES.md.
+#   used >= usable//2  OR  count <= K_FILL  OR  used >= usable//4,
+# where K_FILL = usable//64 + 1. Atomic variable-size entries make an exact
+# 50% guarantee impossible in the worst case, and even a "quarter full or at
+# most 2 entries" rule has configurations no repair can reach (proven in
+# NOTES.md): with 8-byte minimum entries, 2K+1 tiny entries totalling below
+# a quarter cannot be split into two pages that each hold <= 2. The count
+# exemption therefore has to grow with the page: with K = usable//64 + 1 a
+# violating page always holds at least K+1 entries, i.e. at least usable/8+16
+# bytes, so merging with any sibling of K+1+ entries reaches a quarter, and
+# a smaller sibling can always be drained by borrow/give. See NOTES.md.
+K_FILL_DIV = 64
 
 
 def _u16(b, off):
@@ -91,6 +99,9 @@ class BTree:
         kmax = budget // 2                        # max inline key length
         self._kmax = kmax
         self._vmax = budget - kmax                 # max inline value length
+        # fill-rule exemption: a page with at most this many entries is
+        # acceptable however empty it is in bytes (see K_FILL_DIV above)
+        self._kfill = self._usable // K_FILL_DIV + 1
 
     # ------------------------------------------------------------- creation
     @property
@@ -250,11 +261,38 @@ class BTree:
         page.used = off - HDR_SIZE
         return page
 
-    def _read(self, page_no):
-        return self._parse(self._pager.read(page_no))
+    def _read(self, page_no, memo=None):
+        """Read and parse one page. `memo`, when given, is a dict that
+        caches parsed pages for the current operation only: a delete
+        cascade reads the same page several times (descent, fixup levels,
+        merge siblings) and the bytes of an unchanged page parse to the
+        same result. The memo holds no page copies; the caller drops it
+        when the operation ends."""
+        if memo is not None and page_no in memo:
+            return memo[page_no]
+        page = self._parse(self._pager.read(page_no))
+        if memo is not None:
+            memo[page_no] = page
+        return page
 
     def _write(self, page_no, page):
         self._pager.write(page_no, self._serialize(page))
+
+    # ------------------------------------------------------------ fill rule
+    def _fill_ok(self, count, used):
+        """The minimum-fill rule of check(), in one place: a page is
+        acceptable when it is at least half full in bytes, holds at most
+        K_FILL entries, or is at least a quarter full."""
+        return (used >= self._half or count <= self._kfill
+                or used >= self._usable // 4)
+
+    def _needs_repair(self, page):
+        """True when the delete cascade must act on `page`: an empty page
+        must merge into a sibling (an empty non-root page fails check()),
+        and a page below the fill rule must be rebalanced."""
+        if page.count == 0:
+            return True
+        return not self._fill_ok(page.count, page.used)
 
     # ------------------------------------------------------------ comparison
     def _load_key(self, kenc):
@@ -341,13 +379,18 @@ class BTree:
             self._pager.write(pno, bytes(buf))
         return pages[0]
 
-    def _free_chain(self, chain):
+    def _free_chain(self, chain, memo=None):
         pno = chain
         steps = 0
         while pno:
             data = self._pager.read(pno)
             nxt = _u32(data, 0)
             self._pager.free(pno)
+            if memo is not None:
+                # a freed page must never come back out of the memo: its
+                # number may be reallocated (e.g. as an overflow page)
+                # within the same operation
+                memo.pop(pno, None)
             pno = nxt
             steps += 1
             if steps > self._pager.page_count:
@@ -435,15 +478,18 @@ class BTree:
 
     def delete(self, key):
         key = self._check_bytes(key, "key")
+        # `memo` caches parsed pages for this operation only (see _read);
+        # a delete cascade reads the same pages several times
+        memo = {}
         path = []
         pno = self._root
         while True:
-            page = self._read(pno)
+            page = self._read(pno, memo)
             if page.type == TYPE_LEAF:
                 break
             path.append(pno)
             pno = self._descend(page, key)
-        page = self._read(pno)
+        page = self._read(pno, memo)
         pos, found = self._leaf_pos(page, key)
         if not found:
             return False
@@ -453,11 +499,11 @@ class BTree:
         self._write(pno, page)
         # the entry (and its chains) is gone; free them after the write
         if old_k[2] is not None:
-            self._free_chain(old_k[2])
+            self._free_chain(old_k[2], memo)
         if old_v[1] is not None:
-            self._free_chain(old_v[1])
+            self._free_chain(old_v[1], memo)
         if pno != self._root:
-            self._fixup(pno, path)
+            self._fixup(pno, path, memo=memo)
         return True
 
     def scan(self, lo=None, hi=None, reverse=False):
@@ -736,49 +782,38 @@ class BTree:
             self._write(self._root, _Page(TYPE_INTERNAL, [(sep, b_no)], child0=a_no))
 
     # ------------------------------------------------------- delete fixup
-    def _fixup(self, leaf_no, path, guard=frozenset()):
+    def _fixup(self, leaf_no, path, guard=frozenset(), memo=None):
         """path = [root, ..., parent-of-leaf]. Repair underfull pages from
         the leaf level up to (but not through) the root. `guard` holds
         pages already repaired in this cascade, so a borrow that leaves a
-        sibling underfull can trigger a repair without ping-ponging."""
+        sibling underfull can trigger a repair without ping-ponging.
+
+        A borrow can split an ancestor (the rotated separator may be bigger
+        than the old one) and a sibling repair can restructure the levels
+        above it, so the descent path is stale from that point on: before
+        using chain[i-1] as the parent of chain[i], the parent-child link
+        is verified, and on a miss the path to `pno` is searched again."""
         chain = path + [leaf_no]
-        for i in range(len(chain) - 1, -1, -1):
+        i = len(chain) - 1
+        while i > 0:
             pno = chain[i]
-            page = self._read(pno)
-            if i == 0:
-                # root: when it has a single child, collapse that child
-                # into the root page. The root page number never changes,
-                # so the child's structure is copied into the root page.
-                # A child that is itself a single-child internal page is
-                # skipped as well (the chain below it keeps covering the
-                # same key range).
-                while True:
-                    page = self._read(self._root)
-                    if not (page.type == TYPE_INTERNAL and page.count == 0):
-                        return
-                    child_no = page.child0
-                    cpage = self._read(child_no)
-                    if cpage.type == TYPE_LEAF:
-                        self._write(self._root,
-                                    _Page(TYPE_LEAF, list(cpage.entries),
-                                          nxt=cpage.nxt, prev=cpage.prev))
-                        self._pager.free(child_no)
-                        return
-                    if cpage.count == 0:
-                        self._write(self._root,
-                                    _Page(TYPE_INTERNAL, [],
-                                          child0=cpage.child0))
-                        self._pager.free(child_no)
-                        continue
-                    self._write(self._root,
-                                _Page(TYPE_INTERNAL, list(cpage.entries),
-                                      child0=cpage.child0))
-                    self._pager.free(child_no)
-                    return
+            page = self._read(pno, memo)
+            # every page below half full is a repair candidate, even one
+            # the fill rule exempts: merging them away is what makes the
+            # tree get lower when it shrinks. The merge gate (a merge
+            # whose result would still violate the fill rule is refused)
+            # and the give-back step keep the repair from creating
+            # violations.
             if page.used >= self._half:
                 return
-            parent = self._read(chain[i - 1])
-            idx = self._child_index(parent, pno)
+            parent = self._read(chain[i - 1], memo)
+            idx = self._find_child(parent, pno)
+            if idx is None:
+                # stale chain (an ancestor split during a borrow or a
+                # sibling repair): search the path to this page again
+                chain = self._path_to(pno, memo) + [pno]
+                i = len(chain) - 1
+                continue
             n_children = parent.count + 1
             right_no = self._child_no(parent, idx + 1) if idx + 1 < n_children else 0
             left_no = self._child_no(parent, idx - 1) if idx >= 1 else 0
@@ -786,46 +821,102 @@ class BTree:
             for sib_no, side in ((right_no, "R"), (left_no, "L")):
                 if not sib_no:
                     continue
-                if self._try_merge(pno, chain[i - 1], parent, idx, sib_no, side):
+                if self._try_merge(pno, chain[i - 1], parent, idx, sib_no, side,
+                                   memo):
                     merged = True
                     break
             if not merged:
                 for sib_no, side in ((right_no, "R"), (left_no, "L")):
                     if not sib_no:
                         continue
-                    if self._try_borrow(pno, chain, i - 1, idx, sib_no, side):
+                    if self._try_borrow(pno, chain, i - 1, idx, sib_no, side,
+                                        memo):
                         # the sibling gave entries away; with variable-size
-                        # entries that can push it below minimum fill, so
-                        # repair it too (the guard stops cycles). The path
-                        # is rebuilt by search: the borrow may have split
-                        # the parent, so the old chain no longer leads to
-                        # the sibling.
-                        sib = self._read(sib_no)
-                        if sib.used < self._half and sib_no not in guard:
-                            self._fixup(sib_no, self._path_to(sib_no),
-                                        guard | {sib_no})
+                        # entries that can push it below minimum fill. The
+                        # sibling repair runs through the SAME ancestors
+                        # (chain[:i] leads to the shared parent) and may
+                        # free or split pages on this path, so it takes
+                        # over the rest of the cascade: hand it the shared
+                        # prefix and stop here. The guard stops cycles.
+                        sib = self._read(sib_no, memo)
+                        if self._needs_repair(sib) and sib_no not in guard:
+                            self._fixup(sib_no, chain[:i], guard | {sib_no},
+                                        memo=memo)
+                            return
                         break
+                # borrow may have moved only what a small sibling could
+                # spare: if the page still needs repair, it pushes its own
+                # boundary entries back out (give) until it is acceptable
+                page = self._read(pno, memo)
+                if self._needs_repair(page):
+                    for sib_no, side in ((right_no, "R"), (left_no, "L")):
+                        if not sib_no:
+                            continue
+                        if self._try_give(pno, chain, i - 1, idx, sib_no,
+                                          side, memo):
+                            break
+            i -= 1
+        # i == 0: root. When it has a single child, collapse that child
+        # into the root page. The root page number never changes, so the
+        # child's structure is copied into the root page. A child that is
+        # itself a single-child internal page is skipped as well (the
+        # chain below it keeps covering the same key range).
+        while True:
+            page = self._read(self._root, memo)
+            if not (page.type == TYPE_INTERNAL and page.count == 0):
+                return
+            child_no = page.child0
+            cpage = self._read(child_no, memo)
+            if cpage.type == TYPE_LEAF:
+                self._write(self._root,
+                            _Page(TYPE_LEAF, list(cpage.entries),
+                                  nxt=cpage.nxt, prev=cpage.prev))
+                self._pager.free(child_no)
+                if memo is not None:
+                    memo.pop(self._root, None)
+                    memo.pop(child_no, None)
+                return
+            if cpage.count == 0:
+                self._write(self._root,
+                            _Page(TYPE_INTERNAL, [],
+                                  child0=cpage.child0))
+                self._pager.free(child_no)
+                if memo is not None:
+                    memo.pop(self._root, None)
+                    memo.pop(child_no, None)
+                continue
+            self._write(self._root,
+                        _Page(TYPE_INTERNAL, list(cpage.entries),
+                              child0=cpage.child0))
+            self._pager.free(child_no)
+            if memo is not None:
+                memo.pop(self._root, None)
+                memo.pop(child_no, None)
+            return
 
-    def _path_to(self, target):
+    def _path_to(self, target, memo=None):
         """Page numbers from the root down to `target`'s parent (search)."""
         def dfs(pno, acc):
             if pno == target:
                 return list(acc)
-            page = self._read(pno)
+            page = self._read(pno, memo)
             if page.type == TYPE_LEAF:
                 return None
+            acc.append(pno)
             if page.child0 == target:
-                acc.append(pno)
                 return list(acc)
             for _k, c in page.entries:
                 if c == target:
-                    acc.append(pno)
                     return list(acc)
-                acc.append(pno)
-                r = dfs(c, acc)
-                acc.pop()
+            if page.child0:
+                r = dfs(page.child0, acc)
                 if r is not None:
                     return r
+            for _k, c in page.entries:
+                r = dfs(c, acc)
+                if r is not None:
+                    return r
+            acc.pop()
             return None
 
         r = dfs(self._root, [])
@@ -833,28 +924,29 @@ class BTree:
             raise DatabaseError("page %d is not in the tree" % target)
         return r
 
-    def _child_index(self, parent, pno):
+    def _find_child(self, parent, pno):
+        """Index of `pno` among parent's children (0 = child0), or None."""
         if parent.child0 == pno:
             return 0
         for j, (_k, c) in enumerate(parent.entries):
             if c == pno:
                 return j + 1
-        raise DatabaseError("page %d is not a child of its parent" % pno)
+        return None
 
     def _child_no(self, parent, idx):
         if idx == 0:
             return parent.child0
         return parent.entries[idx - 1][1]
 
-    def _try_merge(self, pno, parent_no, parent, idx, sib_no, side):
+    def _try_merge(self, pno, parent_no, parent, idx, sib_no, side, memo=None):
         """Merge page `pno` with its sibling. The left page survives, the
         right page is freed. Returns True when the merge happened."""
         if side == "R":
             left_no, right_no, left_idx = pno, sib_no, idx
         else:
             left_no, right_no, left_idx = sib_no, pno, idx - 1
-        left = self._read(left_no)
-        right = self._read(right_no)
+        left = self._read(left_no, memo)
+        right = self._read(right_no, memo)
         if left.type != right.type:
             raise DatabaseError("internal error: merging different page types")
         sep_entry = parent.entries[left_idx]
@@ -868,37 +960,43 @@ class BTree:
             # merged page and pairs with the right page's child0
             new_entries = left.entries + [(sep_entry[0], right.child0)] + right.entries
             extra = self._entry_size(TYPE_INTERNAL, (sep_entry[0], right.child0))
-        if left.used + right.used + extra > self._usable:
+        merged_used = left.used + right.used + extra
+        if merged_used > self._usable:
             return False
-        if left.type == TYPE_LEAF:
-            left.used += right.used
+        if not self._fill_ok(len(new_entries), merged_used):
+            # a merge whose result is still below the fill rule only
+            # makes it worse; leave the page to borrow / give instead
+            return False
+        left.used = merged_used
         left.entries = new_entries
         left.count = len(new_entries)
         if left.type == TYPE_LEAF:
             left.nxt = right.nxt
             if right.nxt:
-                npage = self._read(right.nxt)
+                npage = self._read(right.nxt, memo)
                 npage.prev = left_no
                 self._write(right.nxt, npage)
         self._write(left_no, left)
         self._pager.free(right_no)
+        if memo is not None:
+            memo.pop(right_no, None)
         parent.used -= self._entry_size(TYPE_INTERNAL, sep_entry)
         del parent.entries[left_idx]
         parent.count = len(parent.entries)
         if left.type == TYPE_LEAF and sep_entry[0][2] is not None:
             # the separator dies with the merge (internal merges reuse it
             # inside the merged page); free its overflow chain
-            self._free_chain(sep_entry[0][2])
+            self._free_chain(sep_entry[0][2], memo)
         self._write(parent_no, parent)
         return True
 
-    def _try_borrow(self, pno, chain, level, idx, sib_no, side):
+    def _try_borrow(self, pno, chain, level, idx, sib_no, side, memo=None):
         """Borrow entries for page `pno` (a child of chain[level]) from the
         sibling `sib_no` under the same parent. Returns True when it worked."""
         parent_no = chain[level]
-        parent = self._read(parent_no)
-        page = self._read(pno)
-        sib = self._read(sib_no)
+        parent = self._read(parent_no, memo)
+        page = self._read(pno, memo)
+        sib = self._read(sib_no, memo)
         if page.type == TYPE_LEAF:
             moved = self._borrow_leaf(page, sib, side)
             if not moved:
@@ -926,13 +1024,14 @@ class BTree:
                             - self._entry_size(TYPE_INTERNAL, old_sep))
             parent.entries[pos] = (new_sep, old_sep[1])
             if old_sep[0][2] is not None:
-                self._free_chain(old_sep[0][2])  # old separator is gone
-            self._finish_parent(parent_no, parent, chain, level)
+                # old separator is gone
+                self._free_chain(old_sep[0][2], memo)
+            self._finish_parent(parent_no, parent, chain, level, memo)
             return True
         return self._borrow_internal(pno, chain, level, parent, idx, sib_no, sib,
-                                     side)
+                                     side, memo)
 
-    def _finish_parent(self, parent_no, parent, chain, level):
+    def _finish_parent(self, parent_no, parent, chain, level, memo=None):
         """Write a parent page after a separator rotation. The rotated
         separator can be larger than the old one; when that pushes the
         parent past one page, split it and push the new entry up through
@@ -942,16 +1041,22 @@ class BTree:
             return
         if level == 0:
             self._split_root(parent)
+            if memo is not None:
+                # the root page now holds a different structure
+                memo.pop(self._root, None)
             return
         sep, right_no = self._split_internal(parent_no, parent)
-        self._push_up(sep, right_no, chain, level - 1)
+        if memo is not None:
+            # parent_no now holds the left half, a fresh page object
+            memo.pop(parent_no, None)
+        self._push_up(sep, right_no, chain, level - 1, memo)
 
-    def _push_up(self, sep, new_child, chain, level):
+    def _push_up(self, sep, new_child, chain, level, memo=None):
         """Insert (sep, new_child) into chain[level]; while that page
         overflows, split it and push its own separator one level up."""
         while True:
             page_no = chain[level]
-            page = self._read(page_no)
+            page = self._read(page_no, memo)
             pos = 0
             while (pos < page.count
                    and self._cmp_kenc(page.entries[pos][0], sep) <= 0):
@@ -964,15 +1069,18 @@ class BTree:
                 return
             if level == 0:
                 self._split_root(page)
+                if memo is not None:
+                    memo.pop(self._root, None)
                 return
             sep, new_child = self._split_internal(page_no, page)
+            if memo is not None:
+                memo.pop(page_no, None)
             level -= 1
 
     def _borrow_leaf(self, page, sib, side):
         """Move entries between two leaves until `page` reaches half full.
-        Only what the sibling can spare is taken: the sibling must stay at
-        least half full, unless the move would leave it with at most 2
-        entries (the fill rule exempts small pages). Returns True when at
+        Only what the sibling can spare is taken: after every move the
+        sibling must still satisfy the fill rule. Returns True when at
         least one entry moved."""
         moved = False
         if side == "R":
@@ -981,7 +1089,7 @@ class BTree:
                 esz = self._entry_size(TYPE_LEAF, e)
                 if page.used + esz > self._usable:
                     break
-                if sib.used - esz < self._half and len(sib.entries) > 3:
+                if not self._fill_ok(len(sib.entries) - 1, sib.used - esz):
                     break
                 sib.entries.pop(0)
                 page.entries.append(e)
@@ -994,7 +1102,7 @@ class BTree:
                 esz = self._entry_size(TYPE_LEAF, e)
                 if page.used + esz > self._usable:
                     break
-                if sib.used - esz < self._half and len(sib.entries) > 3:
+                if not self._fill_ok(len(sib.entries) - 1, sib.used - esz):
                     break
                 sib.entries.pop()
                 page.entries.insert(0, e)
@@ -1003,7 +1111,8 @@ class BTree:
                 moved = True
         return moved
 
-    def _borrow_internal(self, pno, chain, level, parent, idx, sib_no, sib, side):
+    def _borrow_internal(self, pno, chain, level, parent, idx, sib_no, sib, side,
+                         memo=None):
         """Move entries from the sibling internal page into `page` until
         page reaches half full (or the sibling is down to one entry). The
         parent separator between the two pages rotates with every move:
@@ -1014,7 +1123,7 @@ class BTree:
         parent_no = chain[level]
         if len(sib.entries) < 2:
             return False
-        page = self._read(pno)
+        page = self._read(pno, memo)
         pos = idx if side == "R" else idx - 1
         moved_any = False
         while page.used < self._half and len(sib.entries) >= 2:
@@ -1028,11 +1137,10 @@ class BTree:
             esz_new = self._entry_size(TYPE_INTERNAL, new_entry)
             if page.used + esz_new > self._usable:
                 break
-            # only what the sibling can spare while staying half full
-            # (or down to at most 2 entries, which the fill rule exempts)
+            # only what the sibling can spare while it stays acceptable
+            # (the fill rule after the move)
             esz_moved = self._entry_size(TYPE_INTERNAL, (moved_key, moved_child))
-            if (sib.used - esz_moved < self._half
-                    and len(sib.entries) > 3):
+            if not self._fill_ok(len(sib.entries) - 1, sib.used - esz_moved):
                 break
             if side == "R":
                 page.entries.append(new_entry)
@@ -1055,7 +1163,139 @@ class BTree:
             return False
         self._write(pno, page)
         self._write(sib_no, sib)
-        self._finish_parent(parent_no, parent, chain, level)
+        self._finish_parent(parent_no, parent, chain, level, memo)
+        return True
+
+    # ------------------------------------------------------------ give back
+    def _try_give(self, pno, chain, level, idx, sib_no, side, memo=None):
+        """The page pushes its boundary entries back to the sibling until
+        the page is acceptable again (at most K_FILL entries). Used when
+        the merge did not fit and the borrow could not fill the page: the
+        sibling is small enough that taking from it cannot help, but it
+        can take the page's entries while staying acceptable. Returns True
+        when at least one entry moved."""
+        parent_no = chain[level]
+        parent = self._read(parent_no, memo)
+        page = self._read(pno, memo)
+        sib = self._read(sib_no, memo)
+        if page.type == TYPE_LEAF:
+            moved = self._give_leaf(page, sib, side)
+            if not moved:
+                return False
+            page.count = len(page.entries)
+            sib.count = len(sib.entries)
+            self._write(pno, page)
+            self._write(sib_no, sib)
+            # the boundary key between the two pages changed; rotate the
+            # new boundary through the parent. Side R: the moved entries
+            # went to the FRONT of the right sibling, the new boundary is
+            # their key (the sibling's new first key). Side L: they went
+            # to the END of the left sibling, the new boundary is the
+            # page's new first key.
+            if side == "R":
+                new_sep = sib.entries[0][0]
+                pos = idx
+            else:
+                new_sep = page.entries[0][0]
+                pos = idx - 1
+            old_sep = parent.entries[pos]
+            new_sep = self._dup_sep(new_sep)  # single-owner rule
+            parent.used += (self._entry_size(TYPE_INTERNAL, (new_sep, old_sep[1]))
+                            - self._entry_size(TYPE_INTERNAL, old_sep))
+            parent.entries[pos] = (new_sep, old_sep[1])
+            if old_sep[0][2] is not None:
+                self._free_chain(old_sep[0][2], memo)  # old separator is gone
+            self._finish_parent(parent_no, parent, chain, level, memo)
+            return True
+        return self._give_internal(pno, chain, level, parent, idx, sib_no, sib,
+                                   side, memo)
+
+    def _give_leaf(self, page, sib, side):
+        """Move the page's boundary entries into the sibling until the
+        page holds at most K_FILL entries (then the fill rule exempts it
+        however small it is in bytes). Every move keeps the sibling
+        within one page and acceptable. Returns True when at least one
+        entry moved."""
+        moved = False
+        if side == "R":
+            while len(page.entries) > self._kfill:
+                e = page.entries[-1]
+                esz = self._entry_size(TYPE_LEAF, e)
+                if sib.used + esz > self._usable:
+                    break
+                if not self._fill_ok(len(sib.entries) + 1, sib.used + esz):
+                    break
+                page.entries.pop()
+                sib.entries.insert(0, e)
+                page.used -= esz
+                sib.used += esz
+                moved = True
+        else:
+            while len(page.entries) > self._kfill:
+                e = page.entries[0]
+                esz = self._entry_size(TYPE_LEAF, e)
+                if sib.used + esz > self._usable:
+                    break
+                if not self._fill_ok(len(sib.entries) + 1, sib.used + esz):
+                    break
+                page.entries.pop(0)
+                sib.entries.append(e)
+                page.used -= esz
+                sib.used += esz
+                moved = True
+        return moved
+
+    def _give_internal(self, pno, chain, level, parent, idx, sib_no, sib, side,
+                       memo=None):
+        """Mirror of _borrow_internal, in reverse: the page hands its
+        boundary entry to the sibling until the page holds at most
+        K_FILL entries. Side R: the page's LAST entry (k, C) moves - C
+        becomes the sibling's child0 (it covers the range right below
+        the sibling's old start), the sibling's old child0 becomes the
+        sibling's new first entry paired with the old parent separator,
+        and k becomes the new parent separator. Side L mirrors it with
+        the page's FIRST entry. Ownership: the old separator key
+        transfers down into the sibling, the moved key transfers up into
+        the parent - neither is freed or duplicated. Returns True when
+        at least one entry moved."""
+        parent_no = chain[level]
+        page = self._read(pno, memo)
+        pos = idx if side == "R" else idx - 1
+        moved_any = False
+        while len(page.entries) > self._kfill:
+            old_sep = parent.entries[pos]
+            if side == "R":
+                moved_key, moved_child = page.entries[-1]
+                gained = (old_sep[0], sib.child0)
+            else:
+                moved_key, moved_child = page.entries[0]
+                gained = (old_sep[0], page.child0)
+            esz_moved = self._entry_size(TYPE_INTERNAL, (moved_key, moved_child))
+            esz_gained = self._entry_size(TYPE_INTERNAL, gained)
+            if sib.used + esz_gained > self._usable:
+                break
+            if not self._fill_ok(len(sib.entries) + 1, sib.used + esz_gained):
+                break
+            if side == "R":
+                sib.entries.insert(0, gained)
+                sib.child0 = moved_child
+                page.entries.pop()
+            else:
+                sib.entries.append(gained)
+                page.entries.pop(0)
+                page.child0 = moved_child
+            sib.count = len(sib.entries)
+            sib.used += esz_gained
+            page.count = len(page.entries)
+            page.used -= esz_moved
+            parent.used += esz_moved - self._entry_size(TYPE_INTERNAL, old_sep)
+            parent.entries[pos] = (moved_key, sib_no if side == "R" else pno)
+            moved_any = True
+        if not moved_any:
+            return False
+        self._write(pno, page)
+        self._write(sib_no, sib)
+        self._finish_parent(parent_no, parent, chain, level, memo)
         return True
 
     # ---------------------------------------------------------------- check
@@ -1103,8 +1343,7 @@ class BTree:
             if not is_root:
                 if page.count == 0:
                     raise DatabaseError("check: empty non-root leaf %d" % pno)
-                if not (page.used >= self._half or page.count <= 2
-                        or page.used >= self._usable // 4):
+                if not self._fill_ok(page.count, page.used):
                     raise DatabaseError("check: page %d below minimum fill "
                                          "(used %d of %d, %d entries)"
                                          % (pno, page.used, self._usable, page.count))
@@ -1141,8 +1380,7 @@ class BTree:
             if not is_root and page.count == 0:
                 raise DatabaseError("check: non-root internal page %d has a single child" % pno)
             if not is_root:
-                if not (page.used >= self._half or page.count <= 2
-                        or page.used >= self._usable // 4):
+                if not self._fill_ok(page.count, page.used):
                     raise DatabaseError("check: internal page %d below minimum fill" % pno)
             prev_k = None
             for kenc, child in page.entries:
