@@ -35,9 +35,11 @@ all live in values.py.
 
 The functions of this task: typeof, coalesce, ifnull, nullif, iif,
 abs, length - matched to SQLite's argument counts (coalesce and iif
-take two or more; iif(1,2) is iif(1,2,NULL)) and semantics. Everything
-else - every other function name, every column, LIKE and GLOB - is an
-error, raised where the node is evaluated.
+take two or more; iif(1,2) is iif(1,2,NULL)) and semantics. The LIKE
+and GLOB operators and every other built-in function of task 1.3c
+live in functions.py and are merged into the tables below; an unknown
+function name, an unknown column and MATCH/REGEXP still raise where
+the node is evaluated.
 """
 
 import datetime
@@ -45,6 +47,7 @@ import math
 import sys
 
 from . import SQLError
+from . import functions
 from . import values
 from .parser import (BinaryOp, BoolLiteral, BlobLiteral, Between, Case,
                      Cast, Collate, ColumnRef, Current, FloatLiteral,
@@ -622,8 +625,16 @@ def _eval_in(node, env):
 
 
 def _eval_like(node, env):
-    # LIKE, GLOB, MATCH and REGEXP belong to task 1.3c.
-    raise SQLError("the %s operator is not supported yet" % node.kind)
+    # LIKE and GLOB are task 1.3c: the matchers live in functions.py.
+    # MATCH and REGEXP still belong to a later task.
+    if node.kind not in ("LIKE", "GLOB"):
+        raise SQLError("the %s operator is not supported yet" % node.kind)
+    operand = eval_node(node.operand, env)
+    pattern = eval_node(node.pattern, env)
+    escape = (eval_node(node.escape, env) if node.escape is not None
+              else functions._NO_ESCAPE)
+    return functions.eval_like(node.kind, node.negated,
+                               operand, pattern, escape)
 
 
 def _eval_case(node, env):
@@ -935,7 +946,8 @@ def _eval_func(node, env):
 #
 # The argument counts are the probed ones: typeof, abs and length
 # take exactly one; ifnull and nullif exactly two; coalesce and iif
-# two or more.
+# two or more. The task 1.3c functions and their counts live in
+# functions.py and are merged into both tables below.
 # --------------------------------------------------------------------------
 
 _FUNC_ARITY = {
@@ -947,6 +959,24 @@ _FUNC_ARITY = {
     "abs": (1, 1),
     "length": (1, 1),
 }
+
+
+def _value_func(fn):
+    """Wrap one functions.py entry point (name, evaluated arguments)
+    as an expr.py function (name, node, env). Every task 1.3c function
+    evaluates its arguments eagerly, in order."""
+    def run(name, node, env):
+        low, high = functions.ARITY[name.lower()]
+        count = len(node.args)
+        if count < low or (high is not None and count > high):
+            raise _wrong_args(name)
+        return fn(name, [eval_node(a, env) for a in node.args])
+    return run
+
+
+for _fname, _ffunc in functions.FUNCTIONS.items():
+    _FUNCTIONS[_fname] = _value_func(_ffunc)
+_FUNC_ARITY.update(functions.ARITY)
 
 
 def _const_false(node):
@@ -1063,8 +1093,9 @@ def eval_node(node, env):
 
     Raises SQLError for anything SQLite would refuse at run time: an
     unknown function or column or collation, a wrong argument count,
-    an integer overflow in abs, LIKE and GLOB (task 1.3c). database.py
-    wraps this so that no other exception type ever escapes.
+    an integer overflow in abs, a bad ESCAPE, an oversized zeroblob.
+    database.py wraps this so that no other exception type ever
+    escapes.
     """
     handler = _HANDLERS.get(type(node))
     if handler is None:

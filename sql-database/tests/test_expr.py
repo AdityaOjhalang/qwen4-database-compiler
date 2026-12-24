@@ -1290,19 +1290,21 @@ class TestFunctions(Base):
         self.err("SELECT nosuchfunc(1)")
         self.err("SELECT TRUE(1)")
         self.err("SELECT FALSE(1)")
-        self.err("SELECT max(1,2)")
-        self.err("SELECT upper('a')")
-        self.err("SELECT round(1.5)")
         self.err("SELECT count(*)")
         self.err("SELECT typeof()")
         self.err("SELECT length()")
         self.err("SELECT abs()")
         self.err("SELECT abs(1,2)")
+        # max, upper, round and the other names of task 1.3c exist
+        # now; tests/test_functions.py covers them. count(*) stays
+        # unknown: the aggregate forms are a later task.
 
-    def test_like_and_glob_come_later(self):
-        self.err("SELECT 1 LIKE 'a'")
-        self.err("SELECT 'a' NOT LIKE 'a'")
-        self.err("SELECT 1 GLOB 'a'")
+    def test_like_and_glob(self):
+        # Task 1.3c implemented LIKE and GLOB; the full coverage is
+        # in tests/test_functions.py.
+        self.val("SELECT 1 LIKE '1'", 1)
+        self.val("SELECT 'a' NOT LIKE 'a'", 0)
+        self.val("SELECT 1 GLOB '1'", 1)
 
 
 # ---------------------------------------------------------------------------
