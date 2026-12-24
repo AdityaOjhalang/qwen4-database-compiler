@@ -2,7 +2,7 @@
 
 A test of **Qwen4**, a language model that runs on one home PC. It gets three jobs that have right and wrong answers: a SQL database, a compiler to WebAssembly, and a live shared text editor. All project code here is written by Qwen4. This report is updated after every try.
 
-**Status, Dec 24, 2026: early.** The storage engine (files, page cache, B+tree) transactions and crash recovery pass all hidden tests. The SQL language is next.
+**Status, Dec 24, 2026: early.** The storage engine (files, page cache, B+tree, transactions and crash recovery) passes all hidden tests. The SQL language is next.
 
 ## 1. Question and answer so far
 
@@ -120,6 +120,7 @@ These are first impressions from five tasks, not proven habits.
 
 - One run, one model version, one judge. A second run could go differently.
 - The brief for 1.2b did not say clearly that all data must stay in two files. That part of the failure counts against the lead. The crash failure does not depend on it.
+- One hidden check was changed after it failed. After task 1.2b, writing used 780 KB of memory, and the limit was 600 KB. That limit was older than the write-ahead log, for which the brief allows a small index in memory. The new check tests the real rule, that no page contents are kept outside the cache: with 8 times bigger pages, memory per page grew by 52 bytes. It passes.
 - The hidden tests are not perfect. They missed the whole-tree search in task 1.1b. The judge found it by reading the code and then measured it.
 - The judge is also an AI model. The measured numbers come from test programs. The remarks in section 5 are the judge's opinion.
 - The GPU was shared with up to two other projects, so the minutes say little about Qwen4's real speed.
