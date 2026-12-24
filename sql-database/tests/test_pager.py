@@ -4,6 +4,7 @@ import os
 import random
 import shutil
 import tempfile
+import time
 import unittest
 
 from minidb import DatabaseError
@@ -298,6 +299,188 @@ class PagerFreeListTests(TempDirCase):
             p.write(pg, bytes([pg & 0xFF]) * 512)
             self.assertEqual(p.read(pg), bytes([pg & 0xFF]) * 512)
         p.close()
+
+
+class PagerFreeListFastTests(TempDirCase):
+    """Task 1.1a: free()/allocate() must not depend on the number of free
+    pages, and a large free list must load fast on open."""
+
+    def test_alloc_free_alloc_is_fast(self):
+        # 50k allocate, 50k free, 50k allocate: under 5 s in total
+        p = self.make_pager(page_size=512, cache_pages=8)
+        t0 = time.perf_counter()
+        pages = [p.allocate() for _ in range(50000)]
+        for pg in pages:
+            p.free(pg)
+        for _ in range(50000):
+            p.allocate()
+        elapsed = time.perf_counter() - t0
+        self.assertLess(elapsed, 5.0, "50k/50k/50k took %.2fs" % elapsed)
+        self.assertEqual(p.free_count, 0)
+        self.assertEqual(p.page_count, 50001)  # reused, never grew twice
+        self.assertLessEqual(p.cached_pages, 8)
+        p.close()
+
+    def test_open_with_many_free_pages_is_fast(self):
+        p = self.make_pager(page_size=512, cache_pages=8)
+        pages = [p.allocate() for _ in range(50000)]
+        for pg in pages:
+            p.free(pg)
+        p.close()
+        t0 = time.perf_counter()
+        p2 = self.make_pager(cache_pages=8)
+        elapsed = time.perf_counter() - t0
+        self.assertLess(elapsed, 2.0, "open took %.2fs" % elapsed)
+        self.assertEqual(p2.free_count, 50000)
+        self.assertEqual(p2.page_count, 50001)
+        # the last freed page comes first (LIFO), and free pages reject reads
+        with self.assertRaises(DatabaseError):
+            p2.read(pages[-1])
+        self.assertEqual(p2.allocate(), pages[-1])
+        self.assertEqual(p2.read(pages[-1]), b"\x00" * 512)
+        p2.close()
+
+
+class PagerFreePageAccessTests(TempDirCase):
+    def test_free_page_cannot_be_read_or_written(self):
+        p = self.make_pager(page_size=512)
+        a = p.allocate()
+        p.write(a, b"x" * 512)
+        p.free(a)
+        with self.assertRaises(DatabaseError):
+            p.read(a)
+        with self.assertRaises(DatabaseError):
+            p.write(a, b"y" * 512)
+        # after reallocation it works again
+        b = p.allocate()
+        self.assertEqual(b, a)
+        p.write(b, b"y" * 512)
+        self.assertEqual(p.read(b), b"y" * 512)
+
+    def test_double_free_after_reopen_raises(self):
+        p = self.make_pager(page_size=512)
+        a = p.allocate()
+        p.free(a)
+        p.close()
+        p = self.make_pager()
+        self.assertEqual(p.free_count, 1)
+        with self.assertRaises(DatabaseError):
+            p.free(a)
+        # and reading it still raises in the reopened session
+        with self.assertRaises(DatabaseError):
+            p.read(a)
+
+
+class PagerFreeListCorruptionTests(TempDirCase):
+    """A damaged free list (loop, out-of-range number, wrong count) must
+    raise DatabaseError when the file is opened, and never hang."""
+
+    def _file_with_free_pages(self):
+        """Pages 1,2,3; free 2 then 1 -> stack [2, 1], one area page (2):
+        next=0 at offset 0, entries [2, 1] at offsets 4 and 8."""
+        p = self.make_pager(page_size=512)
+        a, b, c = p.allocate(), p.allocate(), p.allocate()
+        p.free(b)
+        p.free(a)
+        p.close()
+        return a, b, c  # 1, 2, 3
+
+    def _patch(self, offset, value):
+        with open(self.path(), "r+b") as fh:
+            fh.seek(offset)
+            fh.write(value.to_bytes(4, "little"))
+
+    def test_area_loop_raises(self):
+        # 130 free pages on 512-byte pages need two area pages (127 entries
+        # each): page 1 -> page 2 -> 0. Make page 1 point to itself; the
+        # walk must notice the loop instead of hanging.
+        p = self.make_pager(page_size=512)
+        pages = [p.allocate() for _ in range(131)]  # pages 1..131
+        for pg in pages[:130]:
+            p.free(pg)
+        p.close()
+        self.assertEqual(self._free_head_of_file(), 1)
+        self._patch(1 * 512 + 0, 1)
+        with self.assertRaises(DatabaseError):
+            self.make_pager()
+
+    def _free_head_of_file(self):
+        with open(self.path(), "rb") as fh:
+            fh.seek(16)
+            return int.from_bytes(fh.read(4), "little")
+
+    def test_out_of_range_entry_raises(self):
+        a, b, c = self._file_with_free_pages()
+        self._patch(b * 512 + 4, 999999)  # first entry of the area page
+        with self.assertRaises(DatabaseError):
+            self.make_pager()
+
+    def test_wrong_count_raises(self):
+        a, b, c = self._file_with_free_pages()
+        self._patch(20, 3)  # header says 3, the area holds 2
+        with self.assertRaises(DatabaseError):
+            self.make_pager()
+
+    def test_duplicate_entry_raises(self):
+        a, b, c = self._file_with_free_pages()
+        self._patch(b * 512 + 8, b)  # second entry becomes a duplicate
+        with self.assertRaises(DatabaseError):
+            self.make_pager()
+
+
+class PagerRandomModelTests(TempDirCase):
+    """Random allocate/free/write/reopen compared with a simple model:
+    a LIFO stack of freed pages, a set of live pages and their contents."""
+
+    def test_random_ops_match_model(self):
+        rnd = random.Random(7)
+        path = os.path.join(self.dir, "model.db")
+        live, stack, data = set(), [], {}
+        page_count = 1
+        p = Pager(path, page_size=512, cache_pages=8)
+        try:
+            for i in range(600):
+                roll = rnd.random()
+                if roll < 0.35 or not live:
+                    if stack:
+                        want = stack.pop()
+                    else:
+                        want = page_count
+                        page_count += 1
+                    got = p.allocate()
+                    self.assertEqual(got, want, "step %d allocate" % i)
+                    live.add(got)
+                    data[got] = b"\x00" * 512
+                elif roll < 0.6:
+                    victim = rnd.choice(sorted(live))
+                    p.free(victim)
+                    live.discard(victim)
+                    stack.append(victim)
+                    del data[victim]
+                    with self.assertRaises(DatabaseError):
+                        p.free(victim)  # double free
+                    if rnd.random() < 0.5:
+                        with self.assertRaises(DatabaseError):
+                            p.read(victim)
+                elif roll < 0.9:
+                    pg = rnd.choice(sorted(live))
+                    blob = bytes(rnd.getrandbits(8) for _ in range(512))
+                    p.write(pg, blob)
+                    data[pg] = blob
+                    self.assertEqual(p.read(pg), blob, "step %d read" % i)
+                else:
+                    # reopen: counts, contents and free pages must survive
+                    p.close()
+                    p = Pager(path, page_size=512, cache_pages=8)
+                    self.assertEqual(p.page_count, page_count)
+                    self.assertEqual(p.free_count, len(stack))
+                    for pg, blob in data.items():
+                        self.assertEqual(p.read(pg), blob)
+                    for pg in stack:
+                        with self.assertRaises(DatabaseError):
+                            p.read(pg)
+        finally:
+            p.close()
 
 
 class PagerCacheTests(TempDirCase):

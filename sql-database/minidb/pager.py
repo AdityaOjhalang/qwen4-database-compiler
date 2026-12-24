@@ -14,10 +14,30 @@ The file is a sequence of fixed-size pages. Page 0 is the header page:
 The rest of the header page is reserved for later layers (WAL, catalog).
 
 Pages 1..page_count-1 belong to the user (B+tree pages etc.). A freed page
-is *not* removed from the file: it goes on a free list stored in the file.
-The first 4 bytes of every free page hold the page number of the next free
-page (0 = end of list). `allocate()` pops from the free list first, so freed
-pages are reused before the file grows.
+is *not* removed from the file. Freed pages form a free list; reading or
+writing a free page raises DatabaseError, and freeing one twice does too.
+
+The free list lives in memory as a LIFO stack of page numbers plus a set
+of the same numbers, so free() and allocate() cost nothing that depends
+on how many pages are already free (double-free detection is O(1) too).
+Only page numbers are kept in memory, never page contents.
+
+The list reaches the file on close(), in arrays spread over the free pages
+themselves:
+
+    - header free_head: the first area page (0 = no free pages);
+    - bytes 0..4 of an area page: the next area page (0 = last);
+    - bytes 4..page_size: u32 array of free page numbers, up to
+      E = (page_size - 4) // 4 of them.
+
+With n free pages the area pages are the first ceil(n / E) entries of the
+stack, and area page i holds stack entries i*E .. (i+1)*E. Opening the
+file reads the whole list (about n/E page reads) and checks it: page
+numbers in range, no page twice, count matching the header, no loop in
+the area chain. A broken list raises DatabaseError and never hangs.
+
+`allocate()` pops from the free list first, so freed pages are reused
+before the file grows.
 
 Cache
 -----
@@ -38,8 +58,10 @@ OFF_PAGE_SIZE = 8
 OFF_PAGE_COUNT = 12
 OFF_FREE_HEAD = 16
 OFF_FREE_COUNT = 20
-# a freed page stores its free-list successor in its first 4 bytes
+# a free-list area page stores the next area page in its first 4 bytes,
+# then the array of free page numbers
 FREE_NEXT_OFF = 0
+FREE_DATA_OFF = 4
 
 
 def _u32(b, off=0):
@@ -126,8 +148,8 @@ class Pager:
         self._cache._write_back = self._flush_page
         # header state
         self._page_count = 0
-        self._free_head = 0
-        self._free_count = 0
+        self._free_stack = []   # free page numbers, LIFO (last freed pops first)
+        self._free_set = set()  # the same pages, for O(1) checks
         self._header_dirty = False
         self._open_file()
 
@@ -145,7 +167,7 @@ class Pager:
     @property
     def free_count(self):
         self._check_open()
-        return self._free_count
+        return len(self._free_stack)
 
     @property
     def cached_pages(self):
@@ -165,8 +187,6 @@ class Pager:
             # new file: write the header page
             self._page_size = self._page_size
             self._page_count = 1
-            self._free_head = 0
-            self._free_count = 0
             hdr = bytearray(self._page_size)
             hdr[0:8] = MAGIC
             hdr[OFF_PAGE_SIZE:OFF_PAGE_SIZE + 4] = _p32(self._page_size)
@@ -188,8 +208,8 @@ class Pager:
                 raise DatabaseError("bad page_size in file header")
             self._page_size = ps  # an existing file keeps its own page size
             self._page_count = _u32(head, OFF_PAGE_COUNT)
-            self._free_head = _u32(head, OFF_FREE_HEAD)
-            self._free_count = _u32(head, OFF_FREE_COUNT)
+            free_head = _u32(head, OFF_FREE_HEAD)
+            free_total = _u32(head, OFF_FREE_COUNT)
             if self._page_count < 1:
                 self._file.close()
                 raise DatabaseError("bad page_count in file header")
@@ -199,6 +219,15 @@ class Pager:
                 raise DatabaseError(
                     "file size %d is not a multiple of page_size %d"
                     % (size, self._page_size))
+            if free_total > self._page_count - 1:
+                self._file.close()
+                raise DatabaseError(
+                    "free_count %d exceeds the number of user pages" % free_total)
+            try:
+                self._load_free_list(free_head, free_total)
+            except DatabaseError:
+                self._file.close()
+                raise
             self._header_dirty = False
 
     def close(self):
@@ -207,9 +236,10 @@ class Pager:
             return
         self._closed = True
         try:
-            # write back all dirty cached pages first (they may extend the
-            # free-list chains stored in the file), then the header
+            # write back all dirty cached pages first, then the free-list
+            # area (its pages hold the persisted list), then the header
             self._flush_all_dirty()
+            self._write_free_area()
             if self._header_dirty:
                 self._write_header_page()
             self._file.sync()
@@ -225,10 +255,15 @@ class Pager:
         if not isinstance(page_no, int) or page_no < 1 or page_no >= self._page_count:
             raise DatabaseError("page number out of range: %r" % (page_no,))
 
+    def _check_not_free(self, page_no):
+        if page_no in self._free_set:
+            raise DatabaseError("page %d is free" % page_no)
+
     def read(self, page_no):
         """Return the page_size bytes of a user page."""
         self._check_open()
         self._check_user_page(page_no)
+        self._check_not_free(page_no)
         data = self._cache.get(page_no)
         if data is not None:
             self._stats["hits"] += 1
@@ -249,6 +284,7 @@ class Pager:
         """Write exactly page_size bytes to a user page (marks it dirty)."""
         self._check_open()
         self._check_user_page(page_no)
+        self._check_not_free(page_no)
         if len(data) != self._page_size:
             raise DatabaseError(
                 "page data must be exactly %d bytes, got %d"
@@ -265,16 +301,14 @@ class Pager:
         """Return a page number: reuse a free page if there is one, else
         grow the file by one page. The returned page reads as all zeros."""
         self._check_open()
-        if self._free_count > 0:
-            page_no = self._free_head
-            nxt = self._read_free_next(page_no)
-            self._free_head = nxt
-            self._free_count -= 1
+        zero = bytes(bytearray(self._page_size))
+        if self._free_stack:
+            page_no = self._free_stack.pop()
+            self._free_set.discard(page_no)
             self._header_dirty = True
             # the page content becomes zeros again
             self._cache.discard(page_no)
-            zero = bytearray(self._page_size)
-            self._write_page_now(page_no, bytes(zero))
+            self._write_page_now(page_no, zero)
             self._stats["writes"] += 1
             return page_no
         page_no = self._page_count
@@ -282,45 +316,90 @@ class Pager:
         self._header_dirty = True
         # zero-fill the new page in the file so later short reads cannot
         # happen even before close()
-        zero = bytearray(self._page_size)
-        self._write_page_now(page_no, bytes(zero))
+        self._write_page_now(page_no, zero)
         self._stats["writes"] += 1
         return page_no
 
     def free(self, page_no):
         """Put a user page on the free list. The page stays in the file;
-        its first 4 bytes now link to the previous free-list head."""
+        its content is zero-filled again when it is reallocated. O(1): the
+        list lives in memory as a stack of page numbers and reaches the
+        file on close()."""
         self._check_open()
         self._check_user_page(page_no)
-        # detect double free: walk the free list (bounded by free_count)
-        seen = set()
-        p = self._free_head
-        while p != 0:
-            if p == page_no:
-                raise DatabaseError("page %d is already free" % page_no)
-            seen.add(p)
-            p = self._read_free_next(p)
-            if len(seen) > self._free_count:
-                raise DatabaseError("corrupt free list")
-        data = bytearray(self.read(page_no))  # read() also caches the page
-        data[FREE_NEXT_OFF:FREE_NEXT_OFF + 4] = _p32(self._free_head)
-        self._cache.put(page_no, data, True)
-        self._free_head = page_no
-        self._free_count += 1
+        if page_no in self._free_set:
+            raise DatabaseError("page %d is already free" % page_no)
+        # a freed page needs no cache image (and must not be written back)
+        self._cache.discard(page_no)
+        self._free_stack.append(page_no)
+        self._free_set.add(page_no)
         self._header_dirty = True
 
-    # -- free-list helpers ----------------------------------------------------
-    def _read_free_next(self, page_no):
-        """Next pointer of a free page: from the cache, or from the file."""
-        cached = self._cache.get(page_no)
-        if cached is not None:
-            self._cache.touch(page_no)
-            return _u32(bytes(cached), FREE_NEXT_OFF)
-        self._stats["reads"] += 1  # a real disk read
-        chunk = self._file.read_at(page_no * self._page_size + FREE_NEXT_OFF, 4)
-        if len(chunk) < 4:
-            raise DatabaseError("short read of free-list pointer")
-        return _u32(chunk)
+    # -- free-list persistence ------------------------------------------------
+    def _load_free_list(self, free_head, free_total):
+        """Read and verify the persisted free list into memory. Raises
+        DatabaseError on any broken list; the visited set bounds the walk,
+        so a loop can never hang."""
+        if free_head == 0:
+            if free_total != 0:
+                raise DatabaseError(
+                    "free_count %d but the free-list head is empty" % free_total)
+            return
+        if free_head < 1 or free_head >= self._page_count:
+            raise DatabaseError("free-list head page %d is out of range" % free_head)
+        entries_per_page = (self._page_size - FREE_DATA_OFF) // 4
+        stack = []
+        seen = set()
+        visited = set()
+        p = free_head
+        while p != 0 and len(stack) < free_total:
+            if p in visited:
+                raise DatabaseError("loop in the free-list area")
+            if p < 1 or p >= self._page_count:
+                raise DatabaseError("free-list area page %d is out of range" % p)
+            visited.add(p)
+            buf = self._file.read_at(p * self._page_size, self._page_size)
+            if len(buf) < self._page_size:
+                raise DatabaseError(
+                    "short read of free-list area page %d" % p)
+            nxt = _u32(buf, FREE_NEXT_OFF)
+            for i in range(entries_per_page):
+                if len(stack) >= free_total:
+                    break
+                x = _u32(buf, FREE_DATA_OFF + 4 * i)
+                if x < 1 or x >= self._page_count:
+                    raise DatabaseError("free page %d is out of range" % x)
+                if x in seen:
+                    raise DatabaseError("page %d is on the free list twice" % x)
+                seen.add(x)
+                stack.append(x)
+            p = nxt
+        if len(stack) != free_total:
+            raise DatabaseError(
+                "free list ends early: %d of %d pages found"
+                % (len(stack), free_total))
+        if not visited <= seen:
+            raise DatabaseError("a free-list area page is not itself free")
+        self._free_stack = stack
+        self._free_set = seen
+
+    def _write_free_area(self):
+        """Persist the free stack as arrays over the free pages themselves."""
+        stack = self._free_stack
+        if not stack:
+            return
+        entries_per_page = (self._page_size - FREE_DATA_OFF) // 4
+        n_areas = (len(stack) + entries_per_page - 1) // entries_per_page
+        for i in range(n_areas):
+            buf = bytearray(self._page_size)
+            nxt = stack[i + 1] if i + 1 < n_areas else 0
+            buf[FREE_NEXT_OFF:FREE_NEXT_OFF + 4] = _p32(nxt)
+            chunk = stack[i * entries_per_page:(i + 1) * entries_per_page]
+            for j, x in enumerate(chunk):
+                off = FREE_DATA_OFF + 4 * j
+                buf[off:off + 4] = _p32(x)
+            self._write_page_now(stack[i], bytes(buf))
+            self._stats["writes"] += 1
 
     # -- disk access (all through the vfs object) ------------------------------
     def _write_page_now(self, page_no, data):
@@ -331,12 +410,13 @@ class Pager:
         self._stats["writes"] += 1
 
     def _write_header_page(self):
+        head = self._free_stack[0] if self._free_stack else 0
         hdr = bytearray(self._page_size)
         hdr[0:8] = MAGIC
         hdr[OFF_PAGE_SIZE:OFF_PAGE_SIZE + 4] = _p32(self._page_size)
         hdr[OFF_PAGE_COUNT:OFF_PAGE_COUNT + 4] = _p32(self._page_count)
-        hdr[OFF_FREE_HEAD:OFF_FREE_HEAD + 4] = _p32(self._free_head)
-        hdr[OFF_FREE_COUNT:OFF_FREE_COUNT + 4] = _p32(self._free_count)
+        hdr[OFF_FREE_HEAD:OFF_FREE_HEAD + 4] = _p32(head)
+        hdr[OFF_FREE_COUNT:OFF_FREE_COUNT + 4] = _p32(len(self._free_stack))
         self._write_page_now(0, bytes(hdr))
         self._stats["writes"] += 1
         self._header_dirty = False

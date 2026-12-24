@@ -2,13 +2,13 @@
 
 A test of **Qwen4**, a language model that runs on one home PC. It gets three jobs that have right and wrong answers: a SQL database, a compiler to WebAssembly, and a live shared text editor. All project code here is written by Qwen4. This report is updated after every try.
 
-**Status, Dec 24, 2026: early.** Two tries at the first task. Work is paused.
+**Status, Dec 24, 2026: early.** The storage engine is being repaired, 1 of its 2 open bugs is fixed.
 
 ## 1. Question and answer so far
 
-Can Qwen4 build hard, exact software alone, from a clear brief? So far, only partly: after 85 minutes it had a storage engine with many correct parts, but it still loses track of pages in some random tests, so it is not accepted.
+Can Qwen4 build hard, exact software alone, from a clear brief? So far, only partly: one very big first task did not get finished in 85 minutes, but a smaller, clear repair passed on the first try in 10 minutes. The storage engine still loses track of pages in some random tests.
 
-One unfinished task is too little for a verdict on the model.
+Two tasks are too little for a verdict on the model.
 
 ## 2. Setup
 
@@ -38,21 +38,22 @@ Rules that changed on the way:
 |---|---|---|---|
 | 1.1 File pages, cache and B+tree | 1 | TIME (old 25-minute limit) | 25 |
 | 1.1 File pages, cache and B+tree | 2 | TIME, and the code does not pass the hidden tests | 60 |
+| 1.1a Fast list of free pages | 1 | **PASS** | 10 |
 
 | Passed first try | Passed after fixes | Failed | Not finished |
 |---|---|---|---|
-| 0 | 0 | 0 | 1 (now split into 3 smaller tasks) |
+| 1 (task 1.1a) | 0 | 0 | 1 (task 1.1, split into 1.1a and 1.1b) |
 
-Measured on the code after try 2:
+Measured on the storage engine:
 
-| Check | Result |
-|---|---|
-| Insert 100,000 short keys (limit 30 s) | 17 s |
-| Memory limit of the page cache | kept |
-| Files closed and opened again | correct |
-| Entries of 1 MB stored and read back | correct |
-| Random operations compared with a simple model | **5 of 23 runs fail** |
-| Delete one very large entry (1 MB key and value) with the smallest page size | **31 s** (inserting it took 0.05 s) |
+| Check | After 1.1 try 2 | After 1.1a |
+|---|---|---|
+| Insert 100,000 short keys (limit 30 s) | 17 s | |
+| Memory limit of the page cache | kept | kept |
+| Files closed and opened again | correct | correct |
+| Entries of 1 MB stored and read back | correct | correct |
+| Random operations compared with a simple model | **5 of 23 runs fail** | open, task 1.1b |
+| Delete one very large entry (1 MB key and value) with the smallest page size | **31 s** | 0.01 s |
 
 Compiler and shared editor: not started.
 
@@ -71,15 +72,27 @@ if prefix > cp:
 
 **Good: its consistency check is real.** It noticed all the damage the judge made to a small tree on purpose.
 
+**Good: a clean repair.** To free a page, the first version walked the whole list of free pages on disk to see if the page was already there:
+
+```python
+while p != 0:
+    if p == page_no:
+        raise DatabaseError("page %d is already free" % page_no)
+    seen.add(p)
+    p = self._read_free_next(p)
+```
+
+Told only that this was slow, it changed the file format, kept a set of page numbers in memory and checked the list for damage when a file is opened: `if page_no in self._free_set`.
+
 **Mistake: big pieces of code before the first run.** In try 1 it threw away two broken drafts of the B+tree and had no tests when time ran out. One bug from that try would have shown up the first time a file was closed. The function returned one number, and the caller expected two:
 
 ```python
 page_no, data = item   # TypeError: cannot unpack non-iterable int object
 ```
 
-**Mistake: its own tests are too kind.** After try 2, all 52 of its tests pass. They miss both open bugs: lost pages when keys of very different lengths are mixed, and the very slow delete.
+**Mistake: its own tests are too kind.** After try 2, all 52 of its tests pass. They missed both bugs: lost pages when keys of very different lengths are mixed, and the very slow delete.
 
-These are first impressions from one task, not proven habits.
+These are first impressions from two tasks, not proven habits.
 
 ## 6. Limits
 
@@ -98,4 +111,4 @@ cd sql-database
 py -m unittest discover -s tests
 ```
 
-These are Qwen4's own tests. They pass, but the code still has the bugs listed above.
+These are Qwen4's own tests. They pass, but the code still has the lost-page bug listed above.
