@@ -15,7 +15,8 @@ Record types:
                to the same page updates the record IN PLACE (the position
                is remembered), so the log never grows with repeated writes.
     REC_META   payload = u32 page_count + u32 n_ops + n_ops operations of
-               8 bytes each (u32 page number + u32 kind):
+               8 bytes each (u32 page number + u32 kind) + u32 n_img +
+               n_img pairs of (u32 page number, u32 image CRC32):
                  OP_FREE      the page went onto the free list
                  OP_ALLOC_POP the page was popped from the free list
                  OP_ALLOC_GROW the file grew by one page (the page number
@@ -24,7 +25,14 @@ Record types:
                The free-list delta is what keeps a small transaction cheap
                even when the file holds tens of thousands of free pages:
                only the operations of THIS transaction are logged, never
-               the whole list.
+               the whole list. The image CRCs are what make the
+               transaction verifiable as a whole: at its COMMIT the scan
+               checks that every PAGE record of the transaction holds
+               exactly the image the META names (and that the sets match).
+               A record whose bytes are an OLDER version of the page - an
+               in-place update a crash lost while the original append was
+               kept - or bytes glued from another generation then fail
+               this check, and the transaction counts as damaged.
     REC_COMMIT payload = u32 sequence number. Ends a transaction.
     REC_FREE   payload = u32 page_count + u32 n + n x u32 free page
                numbers (the whole LIFO free stack). A checkpoint appends
@@ -36,12 +44,15 @@ Record types:
                transaction.
 
 Recovery (Pager open) scans records from offset 0. A transaction is
-complete only when its REC_COMMIT is intact; PAGE/META records of an
+complete only when its REC_COMMIT is intact AND its records match its
+META: every PAGE record of the transaction holds exactly the page image
+the META names, and no page is logged twice. PAGE/META records of an
 incomplete transaction (a crash mid-commit) and any damaged tail - a bad
-CRC, a short read, an impossible length - are ignored, and the log is cut
-back to the end of the last complete transaction. Every framing number is
-checked before the payload is trusted, so a damaged log can never make
-recovery hang or read out of bounds.
+CRC, a short read, an impossible length, a record set that does not match
+its META - are ignored, and the log is cut back to the end of the last
+complete transaction. Every framing number is checked before the payload
+is trusted, so a damaged log can never make recovery hang or read out of
+bounds.
 """
 
 import struct
@@ -89,14 +100,62 @@ def page_record_header(page_no, data):
     return hdr + crc.to_bytes(4, "little")
 
 
-def meta_record(page_count, ops):
-    """The logged transaction header: the committed page count and the
-    ordered free-list operations [(kind, page_no), ...]."""
+def meta_record(page_count, ops, img_crcs=()):
+    """The logged transaction header: the committed page count, the
+    ordered free-list operations [(kind, page_no), ...] and the CRC32 of
+    every page image the transaction logged, as (page_no, crc) pairs.
+    The image CRCs let the scan verify a transaction as a whole at its
+    COMMIT: a PAGE record that holds an older version of the page (a lost
+    in-place update) or bytes glued from another generation no longer
+    matches the META and the transaction counts as damaged."""
     payload = [page_count.to_bytes(4, "little"), len(ops).to_bytes(4, "little")]
     for kind, pno in ops:
         payload.append(pno.to_bytes(4, "little"))
         payload.append(kind.to_bytes(4, "little"))
+    payload.append(len(img_crcs).to_bytes(4, "little"))
+    for pno, crc in img_crcs:
+        payload.append(pno.to_bytes(4, "little"))
+        payload.append((crc & 0xFFFFFFFF).to_bytes(4, "little"))
     return _frame(REC_META, b"".join(payload))
+
+
+# the fixed part of a META payload: page_count + n_ops; the operations
+# (8 bytes each) follow, then u32 n_img and the image pairs (8 each)
+META_HDR = 8
+
+
+def parse_meta(payload):
+    """(page_count, ops, img_crcs) from a META payload, or None when the
+    payload is short, damaged or impossible (a bad op kind, a page twice,
+    a length that does not fit). img_crcs is {page_no: crc32 of image}."""
+    if len(payload) < META_HDR + 4:
+        return None
+    page_count = int.from_bytes(payload[0:4], "little")
+    n_ops = int.from_bytes(payload[4:8], "little")
+    ops_end = META_HDR + 8 * n_ops
+    if len(payload) < ops_end + 4:
+        return None
+    ops = []
+    for i in range(n_ops):
+        pno = int.from_bytes(payload[META_HDR + 8 * i:META_HDR + 8 * i + 4],
+                             "little")
+        kind = int.from_bytes(payload[META_HDR + 8 * i + 4:
+                                      META_HDR + 8 * i + 8], "little")
+        if kind not in (OP_FREE, OP_ALLOC_POP, OP_ALLOC_GROW):
+            return None
+        ops.append((kind, pno))
+    n_img = int.from_bytes(payload[ops_end:ops_end + 4], "little")
+    if len(payload) != ops_end + 4 + 8 * n_img:
+        return None
+    imgs = {}
+    for i in range(n_img):
+        off = ops_end + 4 + 8 * i
+        pno = int.from_bytes(payload[off:off + 4], "little")
+        crc = int.from_bytes(payload[off + 4:off + 8], "little")
+        if pno < 1 or pno in imgs:
+            return None
+        imgs[pno] = crc
+    return page_count, ops, imgs
 
 
 def commit_record(seq):

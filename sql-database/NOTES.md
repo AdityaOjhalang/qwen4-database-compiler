@@ -37,7 +37,16 @@ payload length u32, CRC32 over header+payload) plus the payload.
   kind = free / alloc-pop / alloc-grow: the free-list delta of the
   transaction, in order. Only the operations of THIS transaction are
   logged, never the whole list, so a small transaction stays cheap even
-  with 50,000 free pages in the file.
+  with 50,000 free pages in the file. Then u32 n_img + n_img x
+  (u32 page, u32 image CRC32): the CRC of the image every page of the
+  transaction was logged with. At its COMMIT the scan checks that the
+  newest PAGE record of every page holds exactly the image the META
+  names (a page may be logged twice - freed and reallocated again in
+  the same transaction - then the newest record counts). Bytes that
+  merely parse as records - an older version of a page, a piece glued
+  from another generation - fail this check and the transaction counts
+  as damaged. The pairs cost 8 bytes per logged page, so a small
+  transaction stays small.
 - COMMIT: u32 sequence number. Ends a transaction.
 - FREE: u32 page_count + u32 n + n x u32 page numbers - the whole LIFO
   free stack. A checkpoint appends one at its start (step [0] below) and
@@ -128,7 +137,9 @@ Why every crash window is safe:
 - mid-commit: the COMMIT record is the commit point. Torn or lost
   records mean the transaction is incomplete and is cut away; in-place
   page updates only ever touch records of the CURRENT transaction, so a
-  torn update can at worst invalidate uncommitted data.
+  torn update can at worst invalidate uncommitted data - and a LOST
+  update cannot commit an intermediate version either: the META image
+  CRCs reject the record (see below).
 - mid-checkpoint before the main sync ([0] and [1]): the main file may
   be torn or stale, but the log still holds every transaction and -
   because [0] synced it before the main file was touched - the FREE
@@ -140,9 +151,62 @@ Why every crash window is safe:
   ckpt_seq says so - recovery skips them instead of replaying them
   twice. The cut is synced before the next append; a lost cut before
   the sync is idempotent (the next open cuts again).
-- mid-recovery: the recovery cut is idempotent - a lost cut just means
-  the next open cuts again; the damaged tail was never trusted. In
-  lenient mode the log is not cut at all past the FREE record.
+- mid-recovery: the recovery cut is synced before the session appends,
+  and it is idempotent - a lost cut just means the next open cuts
+  again; the damaged tail was never trusted. In lenient mode the log
+  is not cut past the FREE record.
+
+Why old and new log bytes can never mix (the bug this rework fixed):
+about 1 in 5000 random crash runs used to end unopenable ("damaged
+database: the file header and the free list are unusable ..."). The
+disk history: an earlier crash had left the tail of an unfinished
+transaction in the log; the next open cut the log to the end of the
+last commit WITHOUT a sync yet, appended a new transaction over the
+same offsets and died before the checkpoint's [0] sync. The lost cut
+left the OLD tail bytes in the real file, and the crash kept, lost and
+tore the new writes independently - old bytes were still behind or
+between the new ones. Intact OLD records (their CRCs are still valid)
+glued onto the new bytes could parse as a transaction that never
+existed: it committed the old transaction's free-list ops onto the new
+transaction's pages (wrong data, no error), or it failed the semantic
+checks and the open died with the misleading "damaged database" error.
+The same mixing inside ONE session commits an intermediate page
+version: the record's original append kept, its in-place update lost,
+the COMMIT kept - a state that is neither the one before nor the one
+after the commit.
+
+Two rules make both impossible:
+- the recovery cut (strict and lenient alike) is SYNCED before the
+  session appends anything. A synced truncate is never lost by power
+  loss, so at every moment of a session the real log file ends exactly
+  at the last synced image of that file - and every synced log image
+  is a prefix of records the scan trusts (complete transactions, plus
+  at most one FREE record in its legal place: commit syncs only after
+  its COMMIT, [0] syncs the FREE record, [3] and the recovery cut sync
+  after truncating). Every unsynced operation of a session - appends,
+  in-place updates, the rollback truncate - acts at offsets at or
+  beyond that image (a transaction's first record is appended at or
+  after the savepoint, and no sync runs inside a transaction). So a
+  crash can only lose, shorten or tear THIS session's records: old
+  bytes cannot sit behind or between them, and no record of one
+  generation can complete a transaction of another. (The rollback
+  truncate needs no sync of its own for the same reason: at every
+  begin() the real log file ends exactly at the savepoint, so the
+  truncate is a no-op on the real file - the rolled-back records were
+  never synced and die with the session.)
+- a transaction verifies against its META: at the COMMIT the scan
+  checks that the newest PAGE record of every page holds exactly the
+  image the META names, and that page records only exist together with
+  their META. A lost in-place update leaves the older version in the
+  record, glued bytes hold another generation's image - both fail the
+  check, the transaction counts as damaged, the scan stops there and
+  the open gives the state before it.
+
+So after any crash the open finds: the trusted prefix of complete,
+self-verifying transactions, then - at most - records of the session
+that died, which can only be whole (a completed commit: allowed
+"after") or incomplete/torn (cut away: allowed "before"). Never a
+mix, never a bogus commit.
 
 Locking: `Pager.__init__` takes the exclusive vfs lock on the database
 file (sidecar `<path>.minidb.lock`, released when the owner closes or

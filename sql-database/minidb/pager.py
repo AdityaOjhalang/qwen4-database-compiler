@@ -83,7 +83,11 @@ and in any order):
 - mid-commit: the COMMIT record is the commit point. Torn or lost records
   mean the transaction is incomplete and is cut away; in-place page
   updates only ever touch records of the CURRENT transaction, so a torn
-  update can at worst invalidate uncommitted data.
+  update can at worst invalidate uncommitted data - and a LOST update
+  cannot commit an intermediate version either: every transaction's
+  META names the image CRC of each page it logged, and the scan
+  verifies the newest PAGE record of each page against it (NOTES.md,
+  "Why old and new log bytes can never mix").
 - mid-checkpoint before the main sync ([0] and [1]): the main file may be
   torn or stale, but the log still holds every transaction and - because
   [0] synced it before the main file was touched - the FREECOPY record
@@ -93,11 +97,13 @@ and in any order):
   log may still hold the checkpointed transactions, and the header's
   ckpt_seq says so - recovery skips them instead of replaying them
   twice. A lost cut just means the next open cuts again (idempotent).
-- mid-recovery: the recovery cut is idempotent - a lost cut just means
-  the next open cuts again; the damaged tail was never trusted. When the
-  base came from the log's FREECOPY record (the main file was torn), the
-  log is NOT cut: it holds the only copy of the base until the next
-  checkpoint repairs the main file.
+- mid-recovery: the recovery cut is synced before the session appends
+  anything, so a lost cut can never leave the untrusted tail bytes
+  behind for the session's new records to glue onto (only the next open
+  cuts again); the damaged tail was never trusted. When the base came
+  from the log's FREECOPY record (the main file was torn), the log is
+  NOT cut past the record: it holds the only copy of the base until the
+  next checkpoint repairs the main file.
 
 Opening distinguishes the worlds by what the log scan found:
 - a FREECOPY record in the trusted part of the log: the base is that
@@ -284,6 +290,7 @@ class Pager:
         # transaction state
         self._tx_active = None   # None | "implicit" | "explicit"
         self._tx_records = {}    # page -> log offset, this transaction only
+        self._tx_page_crcs = {}  # page -> CRC32 of its newest logged image
         self._tx_ops = []        # [(kind, page)] free-list ops, this transaction
         self._tx_savepoint = 0
         self._tx_saved_positions = 0
@@ -405,15 +412,20 @@ class Pager:
         if self._header_ok(head):
             try:
                 self._load_base(head, size)
+            except DatabaseError:
+                pass  # the main file does not verify and the log holds
+            else:
+                #                    no base: damaged beyond repair
                 self._replay_threshold = _u32(head, OFF_CKPT_SEQ)
                 self._commit_seq = max(self._commit_seq,
                                        self._replay_threshold)
+                # A scanned transaction passed every framing and CRC
+                # check; if its semantics fail here the log is really
+                # damaged, and that is reported as such - not blamed on
+                # the main file's header.
                 self._apply_txs(txs)
                 self._cut_log(good_end)
                 return
-            except DatabaseError:
-                pass  # the main file does not verify and the log holds
-        #                    no base: damaged beyond repair
         raise DatabaseError(
             "damaged database: the file header and the free list are "
             "unusable and the log holds no free-list copy")
@@ -476,11 +488,14 @@ class Pager:
     def _scan_log(self):
         """Scan the log from offset 0. Return (transactions, free_copy,
         free_copy_end, good_end): every complete transaction as (seq,
-        [(log offset, page)], [(kind, page)], page_count_or_None), the
-        first intact REC_FREE record's (page_count, stack) or None, the
-        offset after that record, and the offset of the end of the last
-        complete transaction. An incomplete transaction or a damaged
-        record ends the scan; nothing after the damage is trusted."""
+        [(log offset, page, image CRC32)], [(kind, page)],
+        page_count_or_None), the first intact REC_FREE record's
+        (page_count, stack) or None, the offset after that record, and
+        the offset of the end of the last complete transaction. A
+        transaction is complete only when its records verify against its
+        META (every PAGE record holds the image the META names, no page
+        twice); an incomplete transaction or a damaged record ends the
+        scan; nothing after the damage is trusted."""
         if self._log_fh is None:
             return [], None, 0, 0
         lf = self._log_fh
@@ -490,9 +505,10 @@ class Pager:
         free_copy_end = 0
         good_end = 0
         off = 0
-        cur_positions = []
+        cur_positions = []   # (log offset, page, image CRC32)
         cur_ops = []
         cur_count = None
+        cur_imgs = None      # {page: image CRC32} of this META, if parsed
         while off < size:
             hdr = lf.read_at(off, wal.REC_HDR)
             parsed = wal.parse_header(hdr)
@@ -506,8 +522,8 @@ class Pager:
                 if plen != 4:
                     break
             elif rtype == wal.REC_META:
-                if plen < 8 or (plen - 8) % 8:
-                    break
+                if plen < 12:
+                    break  # the fixed part alone does not fit
             elif rtype == wal.REC_FREE:
                 if plen < wal.FREE_COPY_HDR:
                     break
@@ -520,26 +536,43 @@ class Pager:
                 break  # damaged record: nothing after it can be trusted
             end = off + wal.REC_HDR + plen
             if rtype == wal.REC_PAGE:
-                cur_positions.append((off, _u32(payload, REC_PAGE_NO_OFF)))
+                pno = _u32(payload, REC_PAGE_NO_OFF)
+                cur_positions.append(
+                    (off, pno,
+                     zlib.crc32(payload[REC_PAGE_DATA_OFF:])
+                     & 0xFFFFFFFF))
             elif rtype == wal.REC_META:
-                n_ops = _u32(payload, 4)
-                if 8 + 8 * n_ops != plen:
+                parsed_meta = wal.parse_meta(payload)
+                if parsed_meta is None:
                     break
-                ops = []
-                bad = False
-                for i in range(n_ops):
-                    kind = _u32(payload, 12 + 8 * i)
-                    if kind not in (wal.OP_FREE, wal.OP_ALLOC_POP,
-                                    wal.OP_ALLOC_GROW):
-                        bad = True
-                        break
-                    ops.append((kind, _u32(payload, 8 + 8 * i)))
-                if bad:
-                    break
-                cur_ops = ops
-                cur_count = _u32(payload, 0)
+                cur_count, cur_ops, cur_imgs = parsed_meta
             elif rtype == wal.REC_COMMIT:
                 seq = _u32(payload, 0)
+                # The transaction must verify against its META: one that
+                # carries PAGE records was always logged with a META
+                # record too (commit() writes META whenever the
+                # transaction holds any record, pages or free-list ops),
+                # and every PAGE record holds exactly the image the META
+                # names. Bytes that merely parse as records - an older
+                # version of a page (an in-place update a crash lost) or
+                # a piece glued from another generation - fail this
+                # check; nothing from this COMMIT on may be trusted.
+                ok = True
+                if cur_imgs is None:
+                    ok = not cur_positions
+                else:
+                    # A page may be logged more than once in one
+                    # transaction (freed and reallocated again): the
+                    # record at the highest offset is the live one -
+                    # positions arrive in offset order, so the dict
+                    # keeps the newest - and it must hold exactly the
+                    # image the META names.
+                    newest = {}
+                    for _po, pno, icrc in cur_positions:
+                        newest[pno] = icrc
+                    ok = (newest == cur_imgs)
+                if not ok:
+                    break
                 if seq + 1 > self._commit_seq:
                     self._commit_seq = seq + 1
                 txs.append((seq, cur_positions, cur_ops, cur_count))
@@ -547,6 +580,7 @@ class Pager:
                 cur_positions = []
                 cur_ops = []
                 cur_count = None
+                cur_imgs = None
             else:  # REC_FREE: the base of the log's transactions
                 if free_copy is not None:
                     break  # a second copy: damaged
@@ -595,13 +629,14 @@ class Pager:
                         "damaged log: page_count %d does not match "
                         "the logged operations" % tx_count)
                 self._page_count = count
-            for _po, pno in positions:
+            for _po, pno, _icrc in positions:
                 if pno < 1 or pno >= count:
                     raise DatabaseError("damaged log: page %d out of range"
                                         % pno)
-            for po, pno in positions:
+            for po, pno, _icrc in positions:
                 self._wal_pos[pno] = po
-            self._wal_page_positions.extend(positions)
+            self._wal_page_positions.extend((po, pno)
+                                            for po, pno, _ in positions)
             self._wal_page_count += len(positions)
         if self._recovery_base is not None:
             # lenient mode: every page the committed state needs but the
@@ -615,9 +650,22 @@ class Pager:
                         % pno)
 
     def _cut_log(self, good_end):
-        """Cut the log back to the end of the last complete transaction."""
+        """Cut the log back to the end of the last complete transaction,
+        and SYNC the cut before the session appends anything.
+
+        The sync matters: without it a crash right after the recovery cut
+        may lose the truncate, so the untrusted tail bytes stay in the
+        real log file. The session then appends its new transaction over
+        those offsets, and a crash keeps, loses or tears the new writes
+        independently - intact OLD records (their CRCs are still valid)
+        can glue onto the new bytes and parse as a transaction that never
+        existed, committing wrong data or raising a bogus "damaged log"
+        error. With the cut synced, the real log file ends exactly at
+        good_end: no old bytes exist at or beyond any offset the session
+        appends to, so gluing cannot happen (NOTES.md, crash safety)."""
         if self._log_fh is not None and good_end < self._log_fh.size():
             self._log_fh.truncate(good_end)
+            self._log_fh.sync()
         self._wal_size = good_end
 
     def close(self):
@@ -677,7 +725,12 @@ class Pager:
             self._spill(page_no, self._cache.get(page_no))
             self._cache.clear_dirty(page_no)
         if self._tx_records or self._tx_ops:
-            self._log_append(wal.meta_record(self._page_count, self._tx_ops))
+            # every page the transaction logged, with the CRC of its
+            # newest image: the scan verifies the records against this
+            imgs = [(pno, self._tx_page_crcs[pno])
+                    for pno in self._tx_records]
+            self._log_append(wal.meta_record(self._page_count, self._tx_ops,
+                                             imgs))
             self._log_append(wal.commit_record(self._commit_seq))
             self._commit_seq += 1
             if not self._autocheckpoint_due():
@@ -726,6 +779,7 @@ class Pager:
         del self._wal_page_positions[self._tx_saved_positions:]
         self._wal_page_count = self._tx_saved_page_count
         self._tx_records = {}
+        self._tx_page_crcs = {}
         self._tx_ops = []
         self._tx_active = None
 
@@ -749,6 +803,7 @@ class Pager:
         self._tx_saved_page_count = self._wal_page_count
         self._tx_page_count0 = self._page_count
         self._tx_records = {}
+        self._tx_page_crcs = {}
         self._tx_ops = []
 
     # -- page access ---------------------------------------------------------
@@ -834,6 +889,7 @@ class Pager:
             self._tx_ops.append((wal.OP_ALLOC_GROW, page_no))
         off = self._log_append(wal.page_record(page_no, zero))
         self._tx_records[page_no] = off
+        self._tx_page_crcs[page_no] = zlib.crc32(zero) & 0xFFFFFFFF
         self._wal_page_positions.append((off, page_no))
         self._wal_page_count += 1
         self._stats["writes"] += 1
@@ -985,6 +1041,9 @@ class Pager:
         appended once per transaction, later changes update it in place.
         Called from cache eviction and from commit()."""
         off = self._tx_records.get(page_no)
+        # the CRC of the newest image goes into this transaction's META
+        # record: the scan verifies every logged PAGE record against it
+        self._tx_page_crcs[page_no] = zlib.crc32(data) & 0xFFFFFFFF
         if off is None:
             off = self._log_append(wal.page_record(page_no, data))
             self._tx_records[page_no] = off

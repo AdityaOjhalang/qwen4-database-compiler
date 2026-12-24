@@ -10,7 +10,7 @@ Each piece is one module of about 400 lines. 60 min per try. Two TIMEs on one ta
   - [x] 1.1a (hard) pager: freeing many pages must not get slower with the length of the free list
   - [x] 1.1b (hard) B+tree put/delete with mixed key lengths: rebalance after delete and put loses track of pages; NOTES.md
 - [x] 1.2a (hard) log format, begin/commit/rollback, big transactions that spill
-- [ ] 1.2b (hard) recovery, checkpoint, lock
+- [x] 1.2b (hard) recovery, checkpoint, lock
 - [ ] 1.3a (medium) tokenizer + parser for expressions and SELECT without tables
 - [ ] 1.3b (hard) values: affinity, comparison, arithmetic, CAST, number to text
 - [ ] 1.3c (hard) functions, LIKE, GLOB, CASE, IN, collations, params

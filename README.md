@@ -2,13 +2,13 @@
 
 A test of **Qwen4**, a language model that runs on one home PC. It gets three jobs that have right and wrong answers: a SQL database, a compiler to WebAssembly, and a live shared text editor. All project code here is written by Qwen4. This report is updated after every try.
 
-**Status, Dec 24, 2026: early.** The storage engine (files, page cache, B+tree) and transactions with a write-ahead log pass all hidden tests. Crash safety is in progress.
+**Status, Dec 24, 2026: early.** The storage engine (files, page cache, B+tree) transactions and crash recovery pass all hidden tests. The SQL language is next.
 
 ## 1. Question and answer so far
 
-Can Qwen4 build hard, exact software alone, from a clear brief? So far: yes, but slowly, and only with a strict outside check. Its storage engine passes every hidden test after about 4.5 hours of work, while its own tests said "all fine" at a time when the engine still lost data pages.
+Can Qwen4 build hard, exact software alone, from a clear brief? So far: yes, but slowly, and only with a strict outside check. Its storage engine passes every hidden test after about 6.5 hours of work. On the way its own tests said "all fine" three times while the engine still had serious bugs.
 
-Four tasks are too few for a verdict on the model.
+Five tasks are too few for a verdict on the model.
 
 ## 2. Setup
 
@@ -45,10 +45,11 @@ Rules that changed on the way:
 | 1.2a Transactions, write-ahead log | 1 | **PASS** | 28 |
 | 1.2b Crash safety | 1 | **FAIL**: 1 of 4 random runs with several crashes cannot be opened again | 34 |
 | 1.2b Crash safety | 2 | **FAIL**: 2 of 9,621 random crash runs cannot be opened again | 37 |
+| 1.2b Crash safety | 3 | **PASS** | 28 |
 
 | Passed first try | Passed after fixes | Failed | Not finished |
 |---|---|---|---|
-| 2 (tasks 1.1a, 1.2a) | 1 (task 1.1b) | 0 | 2 (1.1, too big, split into 1.1a and 1.1b; 1.2b, on try 3) |
+| 2 (tasks 1.1a, 1.2a) | 2 (tasks 1.1b, 1.2b) | 0 | 1 (task 1.1, too big, split into 1.1a and 1.1b) |
 
 Measured on the storage engine:
 
@@ -60,6 +61,8 @@ Measured on the storage engine:
 | Entries of 1 MB stored and read back | correct | correct |
 | Random operations compared with a simple model | **5 of 23 runs fail** | 1,180 of 1,180 right |
 | Delete one very large entry (1 MB key and value) with the smallest page size | **31 s** | 0.01 s |
+| Random runs with power loss, lost and torn writes, several crashes in a row | not built yet | 44,807 of 44,807 right |
+| Kill the process 40 times while it saves | not built yet | nothing lost |
 | Most pages read by one delete, tree of 12,150 pages | not measured | 23 (it was 1,811 after 1.1b try 1) |
 
 Compiler and shared editor: not started.
@@ -93,7 +96,7 @@ Told only that this was slow, it changed the file format, kept a set of page num
 
 **Good: the write-ahead log worked on the first try.** A commit writes only what changed, also for the list of free pages, and needs one sync to disk. A transaction may be much bigger than the memory limit: pages that do not fit wait in the log.
 
-**Good: it can throw away its own design.** When its first crash recovery failed, it did not patch it. It wrote a test that showed the failure, replaced the design with a simpler one, and went from 1 bad run in 4 to 1 in about 5,000.
+**Good: it can throw away its own design.** When its first crash recovery failed, it did not patch it. It wrote a test that showed the failure, replaced the design with a simpler one, and went from 1 bad run in 4 to 1 in about 5,000, and then to 0 in 44,807. In the last try it also found and fixed a second bug of the same kind that nobody had told it about.
 
 **Mistake: big pieces of code before the first run.** In try 1 it threw away two broken drafts of the B+tree and had no tests when time ran out. One bug from that try would have shown up the first time a file was closed. The function returned one number, and the caller expected two:
 
@@ -111,7 +114,7 @@ return (used >= self._half or count <= self._kfill   # kfill = 64 on a 4096-byte
 
 It said so openly in its summary and gave a reason. When it was told that this breaks the brief, it made the check strict again in try 2.
 
-These are first impressions from four tasks, not proven habits.
+These are first impressions from five tasks, not proven habits.
 
 ## 6. Limits
 
