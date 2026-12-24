@@ -1,0 +1,101 @@
+# How good is a free local model at hard systems code?
+
+A test of **Qwen4**, a language model that runs on one home PC. It gets three jobs that have right and wrong answers: a SQL database, a compiler to WebAssembly, and a live shared text editor. All project code here is written by Qwen4. This report is updated after every try.
+
+**Status, Dec 24, 2026: early.** Two tries at the first task. Work is paused.
+
+## 1. Question and answer so far
+
+Can Qwen4 build hard, exact software alone, from a clear brief? So far, only partly: after 85 minutes it had a storage engine with many correct parts, but it still loses track of pages in some random tests, so it is not accepted.
+
+One unfinished task is too little for a verdict on the model.
+
+## 2. Setup
+
+| | |
+|---|---|
+| Model that writes the code | Qwen4-35B-A3B (NVFP4) on Basalt 0.11.0 |
+| PC | RTX 5080 16 GB, 62 GB RAM, Windows 11 |
+| Planner and judge | Claude Opus 5.6 |
+| Languages | Python 3.12 (database), JavaScript on Node 24 (compiler, editor), standard library only |
+
+## 3. Method
+
+- **Who wrote what.** Qwen4 wrote everything in `sql-database/minidb` and `sql-database/tests`. Claude wrote the plan, the briefs, `SPEC.md`, the scoreboard, this report and the hidden tests. Claude does not write or repair project code.
+- **Briefs** give the goal, interfaces, limits and a command that must pass. They do not explain the solution.
+- **Hidden tests** decide, not Qwen4's own tests. Qwen4 is told what went wrong, never what the test is. The tests will be published here when the challenge is over.
+- **Tries.** A first try plus two fixes, each in a new session. Then the task is marked FAILED.
+
+Rules that changed on the way:
+
+1. The time limit was 25 minutes per try. It is now 60, because three projects were sharing one GPU. Try 1 was first written down as FAILED and then changed to TIME.
+2. A try stopped only by the clock is TIME and does not use up a try. Two TIMEs mean the task was too big and must be split.
+3. Tasks are now cut to about 400 lines each. The first task was much bigger: Qwen4 wrote about 1,650 lines of code and 950 lines of tests for it.
+
+## 4. Results
+
+| Task | Try | Result | Minutes |
+|---|---|---|---|
+| 1.1 File pages, cache and B+tree | 1 | TIME (old 25-minute limit) | 25 |
+| 1.1 File pages, cache and B+tree | 2 | TIME, and the code does not pass the hidden tests | 60 |
+
+| Passed first try | Passed after fixes | Failed | Not finished |
+|---|---|---|---|
+| 0 | 0 | 0 | 1 (now split into 3 smaller tasks) |
+
+Measured on the code after try 2:
+
+| Check | Result |
+|---|---|
+| Insert 100,000 short keys (limit 30 s) | 17 s |
+| Memory limit of the page cache | kept |
+| Files closed and opened again | correct |
+| Entries of 1 MB stored and read back | correct |
+| Random operations compared with a simple model | **5 of 23 runs fail** |
+| Delete one very large entry (1 MB key and value) with the smallest page size | **31 s** (inserting it took 0.05 s) |
+
+Compiler and shared editor: not started.
+
+Details: [SCOREBOARD.md](SCOREBOARD.md). Plan: [TASKS.md](TASKS.md).
+
+## 5. What it did well, and its mistakes
+
+**Good: it understood the hard parts of the design.** Keys can be 1 MB long, so it keeps a short prefix in the page and reads the rest only when the prefix does not decide:
+
+```python
+if prefix < cp:
+    return -1
+if prefix > cp:
+    return 1
+```
+
+**Good: its consistency check is real.** It noticed all the damage the judge made to a small tree on purpose.
+
+**Mistake: big pieces of code before the first run.** In try 1 it threw away two broken drafts of the B+tree and had no tests when time ran out. One bug from that try would have shown up the first time a file was closed. The function returned one number, and the caller expected two:
+
+```python
+page_no, data = item   # TypeError: cannot unpack non-iterable int object
+```
+
+**Mistake: its own tests are too kind.** After try 2, all 52 of its tests pass. They miss both open bugs: lost pages when keys of very different lengths are mixed, and the very slow delete.
+
+These are first impressions from one task, not proven habits.
+
+## 6. Limits
+
+- One run, one model version, one judge. A second run could go differently.
+- The judge is also an AI model. The measured numbers come from test programs. The remarks in section 5 are the judge's opinion.
+- The GPU was shared with up to two other projects, so the minutes say little about Qwen4's real speed.
+- Mistakes by the lead: the first task was too big, and the brief for try 2 first said "about 20 minutes" and was corrected to 60 while it was running.
+- The code as it was after try 1 was not saved. The history starts after try 2.
+
+## 7. How to run it
+
+There is no SQL yet, only the storage layer. With Python 3.12 on Windows:
+
+```
+cd sql-database
+py -m unittest discover -s tests
+```
+
+These are Qwen4's own tests. They pass, but the code still has the bugs listed above.
