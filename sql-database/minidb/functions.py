@@ -209,6 +209,11 @@ def _match_tokens(s, tokens):
                 return True
         if star_t >= 0:
             star_i += 1
+            if star_i > n:
+                # the string is used up; retrying the last wildcard
+                # from beyond its end can never match (probed: this
+                # is where SQLite stops, 'a_b' LIKE '%bA' is 0).
+                return False
             i = star_i
             t = star_t + 1
             continue
@@ -320,7 +325,9 @@ def _fmt_f(core, prec, comma, alt):
     zero, thousands groups with the ',' flag, '.' kept with '#'."""
     p = 6 if prec is None else prec
     with localcontext() as ctx:
-        ctx.prec = p + 320
+        # the headroom covers the 1000-digit core of the 9e+999 that
+        # the zero flag renders for an infinity (see _float_field).
+        ctx.prec = p + 1100
         q = core.quantize(Decimal(1).scaleb(-p), rounding=ROUND_HALF_UP)
     s = format(q, "f")
     if comma:
@@ -331,9 +338,10 @@ def _fmt_f(core, prec, comma, alt):
     return s
 
 
-def _fmt_e(core, prec, upper):
+def _fmt_e(core, prec, upper, alt):
     """%e/%E: prec decimals (default 6), exponent at least two
-    digits."""
+    digits; '#' keeps a '.' even when the precision is 0 (probed:
+    '%#.0e' of 2.5 is '3.e+00')."""
     p = 6 if prec is None else prec
     if core == 0:
         mant = Decimal(0)
@@ -348,18 +356,24 @@ def _fmt_e(core, prec, upper):
             mant = mant.scaleb(-1)
             e += 1
     s = format(mant, ".%df" % p)
+    if alt and "." not in s:
+        s += "."
     exp = ("-" if e < 0 else "+") + str(abs(e)).rjust(2, "0")
     return s + ("E" if upper else "e") + exp
 
 
-def _fmt_g(core, prec, upper, alt):
+def _fmt_g(core, prec, upper, alt, comma):
     """%g/%G: prec significant digits (default 6, 0 means 1); e style
     when the exponent is below -4 or at least prec, trailing zeros
-    stripped unless '#'."""
+    stripped unless '#' (a '.' is then kept, probed: '%#.0g' of 2.0
+    is '2.'); the whole-number part gets thousands groups with ','
+    in the f style (probed: '%,.4g' of 1234.5 is '1,235')."""
     p = 6 if prec is None else prec
     if p == 0:
         p = 1
     if core == 0:
+        if alt:
+            return "0." + "0" * (p - 1)
         return "0"
     e0 = core.adjusted()
     with localcontext() as ctx:
@@ -370,14 +384,22 @@ def _fmt_g(core, prec, upper, alt):
     if e < -4 or e >= p:
         mant = q.scaleb(-e)
         s = format(mant, ".%df" % (p - 1))
+        if alt and "." not in s:
+            s += "."
         exp = ("-" if e < 0 else "+") + str(abs(e)).rjust(2, "0")
         s += ("E" if upper else "e") + exp
     else:
         s = format(q, ".%df" % (p - 1 - e))
+        if comma:
+            whole, dot, frac = s.partition(".")
+            s = _group(whole) + ("." + frac if dot else "")
     if not alt:
-        s = s.rstrip("0")
-        if s.endswith("."):
-            s = s[:-1]
+        # only digits AFTER a dot are stripped (probed: '%.2g' of 10
+        # keeps the significant trailing zero of the whole part)
+        if "." in s:
+            s = s.rstrip("0")
+            if s.endswith("."):
+                s = s[:-1]
     return s
 
 
@@ -394,42 +416,66 @@ def _pad_field(body, width, left, zero):
     return body
 
 
-def _float_field(arg, width, prec, left, zero, conv, comma, alt):
+def _render_float(core, prec, conv, comma, alt):
+    """The body of one %f/%e/%E/%g/%G field from a 16-digit core."""
+    if conv == "f":
+        return _fmt_f(core, prec, comma, alt)
+    if conv == "e" or conv == "E":
+        return _fmt_e(core, prec, conv == "E", alt)
+    return _fmt_g(core, prec, conv == "G", alt, comma)
+
+
+# The precision a float conversion renders is clamped to 10^8 (probed:
+# '%.2000000000f' of 0.5 gives 10^8 decimals, not 2*10^9).
+_FLOAT_PREC_MAX = 100000000
+
+
+def _float_field(arg, width, prec, left, zero, conv, comma, alt, sign):
     """One %f/%e/%E/%g/%G field: numerify the argument, render the
-    16-digit core, pad to the width."""
+    16-digit core, pad to the width. sign is '' / '+' / ' ' (the last
+    sign flag); a negative value overrides it with '-'."""
     if arg is None:
         r = 0.0
     else:
         r = numerify(arg)
         if isinstance(r, int):
             r = float(r)
-    if r == math.inf:
-        return _pad_field("Inf", width, left, zero)
-    if r == -math.inf:
-        return _pad_field("-Inf", width, left, zero)
-    neg = r < 0.0
-    sign = "-" if neg else ""
-    a = -r if neg else r
-    core = _core16(a)
-    if conv == "f":
-        body = _fmt_f(core, prec, comma, alt)
-    elif conv == "e" or conv == "E":
-        body = _fmt_e(core, prec, conv == "E")
+    if prec is not None and prec > _FLOAT_PREC_MAX:
+        prec = _FLOAT_PREC_MAX
+    if r == math.inf or r == -math.inf:
+        if r == -math.inf:
+            sgn = "-"
+        else:
+            sgn = sign
+        if zero:
+            # the zero flag renders an infinity as 9e+999 in the
+            # conversion's own style (probed: '%05f' of inf is '9'
+            # followed by 999 zeros and '.000000', '%05e' is
+            # '9.000000e+999', '%05g' is '9e+999')
+            body = _render_float(Decimal(9).scaleb(999), prec, conv,
+                                 comma, alt)
+        else:
+            body = "Inf"
     else:
-        body = _fmt_g(core, prec, conv == "G", alt)
-    if zero and not left and width > len(sign) + len(body):
-        return sign + "0" * (width - len(sign) - len(body)) + body
-    pad = width - len(sign) - len(body)
+        neg = r < 0.0
+        sgn = "-" if neg else sign
+        core = _core16(-r if neg else r)
+        body = _render_float(core, prec, conv, comma, alt)
+    if zero and not left and width > len(sgn) + len(body):
+        return sgn + "0" * (width - len(sgn) - len(body)) + body
+    pad = width - len(sgn) - len(body)
     if pad > 0:
-        full = sign + body
+        full = sgn + body
         if left:
             return full + " " * pad
         return " " * pad + full
-    return sign + body
+    return sgn + body
 
 
-def _int_field(arg, conv, width, prec, left, zero, alt, comma, plus, space):
-    """One %d/%i/%u/%x/%X/%o field."""
+def _int_field(arg, conv, width, prec, left, zero, alt, comma, sign):
+    """One %d/%i/%u/%x/%X/%o/%p field. sign is '' / '+' / ' ' (the
+    last sign flag) and applies to %d/%i only; a negative value
+    overrides it with '-'."""
     n = 0 if arg is None else to_int64(arg)
     if conv == "d" or conv == "i":
         neg = n < 0
@@ -438,14 +484,8 @@ def _int_field(arg, conv, width, prec, left, zero, alt, comma, plus, space):
             digits = "0" * (prec - len(digits)) + digits
         if comma:
             digits = _group(digits)
-        if neg:
-            sign = "-"
-        elif plus and not space:
-            sign = "+"
-        elif space and not plus:
-            sign = " "
-        else:
-            sign = ""
+        sgn = "-" if neg else sign
+        prefix = ""          # '#' has no effect on %d/%i
     else:
         u = n & _U64
         if conv == "u":
@@ -458,25 +498,42 @@ def _int_field(arg, conv, width, prec, left, zero, alt, comma, plus, space):
             digits = format(u, "x" if conv == "x" else "X")
         if prec is not None and len(digits) < prec:
             digits = "0" * (prec - len(digits)) + digits
-        sign = ""
-    prefix = ""
-    if alt:
-        if conv == "x":
-            prefix = "0x"
-        elif conv == "X":
-            prefix = "0X"
-        elif conv == "o":
-            prefix = "0"
-    field = sign + prefix + digits
-    if zero and not left and width > len(field):
-        # the zeros go between the sign/prefix and the digits
-        return sign + prefix + "0" * (width - len(field)) + digits
+        sgn = ""
+        # '#' prefixes only a NON-ZERO value (probed: '%#x' of 0 is
+        # '0', '%#o' of 0 is '0', '%#p' of 0 is '0'); %p prefixes
+        # '0x' (probed: '%#p' of 42 is '0x2A').
+        if alt and u != 0:
+            if conv == "x":
+                prefix = "0x"
+            elif conv == "X":
+                prefix = "0X"
+            elif conv == "o":
+                prefix = "0"
+            elif conv == "p":
+                prefix = "0x"
+            else:
+                prefix = ""
+        else:
+            prefix = ""
+    field = sgn + prefix + digits
+    if zero and width > len(field):
+        # the zeros go between the sign/prefix and the digits; for
+        # integers the zero flag beats the left flag (probed:
+        # '%-05d' of 5 is '00005')
+        return sgn + prefix + "0" * (width - len(field)) + digits
     pad = width - len(field)
     if pad > 0:
         if left:
             return field + " " * pad
         return " " * pad + field
     return field
+
+
+# The result-length ceiling: a printf result of 10^9 or more
+# characters is NULL (probed: '%999999999d' builds, '%1000000000d'
+# and '%d%999999999d' are NULL), and a width or a precision that
+# would need 10^9 or more characters is NULL without building.
+_LIMIT = 1000000000
 
 
 def _printf(name, args):
@@ -492,6 +549,7 @@ def _printf(name, args):
     if not isinstance(fmt, str):
         fmt = value_text(fmt)
     out = []
+    total = 0
     i = 0
     n = len(fmt)
     ai = 1
@@ -500,21 +558,25 @@ def _printf(name, args):
         c = fmt[i]
         if c != "%":
             out.append(c)
+            total += 1
             i += 1
             continue
         i += 1
         if i >= n:
             out.append("%")
+            total += 1
             break
-        left = plus = space = zero = alt = comma = False
+        left = zero = alt = comma = False
+        sign = ""               # the LAST of '+'/' ' wins (probed:
+                                # '%+ d' is ' 5', '% +d' is '+5')
         while i < n and fmt[i] in "-+ #0,":
             ch = fmt[i]
             if ch == "-":
                 left = True
             elif ch == "+":
-                plus = True
+                sign = "+"
             elif ch == " ":
-                space = True
+                sign = " "
             elif ch == "0":
                 zero = True
             elif ch == "#":
@@ -522,27 +584,24 @@ def _printf(name, args):
             else:
                 comma = True
             i += 1
+        # A literal width/precision wraps mod 2^31 (probed: '%3000000000d'
+        # pads to 852516352, '%2147483648d' to nothing); a '*' width or
+        # precision wraps like a C int and a negative one is negated
+        # again in int32 (so INT_MIN stays negative and pads nothing).
         width = 0
         if i < n and fmt[i] == "*":
             i += 1
             wa = args[ai] if ai < nargs else None
             ai += 1
-            w = 0 if wa is None else to_int64(wa)
+            w = _wrap32(0 if wa is None else to_int64(wa))
             if w < 0:
                 left = True
-                w = -w
-            width = _wrap32(w)
-            if width < 0:
-                left = True
-                width = -width
+                w = _wrap32(-w)
+            width = w if w > 0 else 0
         else:
             while i < n and "0" <= fmt[i] <= "9":
-                width = width * 10 + (ord(fmt[i]) - 48)
+                width = (width * 10 + (ord(fmt[i]) - 48)) & 0x7FFFFFFF
                 i += 1
-            width = _wrap32(width)
-            if width < 0:
-                left = True
-                width = -width
         prec = None
         if i < n and fmt[i] == ".":
             i += 1
@@ -550,80 +609,117 @@ def _printf(name, args):
                 i += 1
                 pa = args[ai] if ai < nargs else None
                 ai += 1
-                p = 0 if pa is None else to_int64(pa)
+                p = _wrap32(0 if pa is None else to_int64(pa))
+                if p < 0:
+                    p = _wrap32(-p)
                 prec = p if p >= 0 else None
             else:
                 p = 0
                 while i < n and "0" <= fmt[i] <= "9":
-                    p = p * 10 + (ord(fmt[i]) - 48)
+                    p = (p * 10 + (ord(fmt[i]) - 48)) & 0x7FFFFFFF
                     i += 1
-                prec = _wrap32(p)
-                if prec < 0:
-                    prec = None
+                prec = p
         while i < n and fmt[i] == "l":
             i += 1
         if i >= n:
             return None          # a spec with no conversion at all
         conv = fmt[i]
         i += 1
-        if conv == "%":
-            out.append("%")
-            continue
-        if conv not in _CONVS:
-            return None
         if conv == "n":
             continue             # %n prints nothing, consumes nothing
-        arg = args[ai] if ai < nargs else None
-        ai += 1
-        if conv in "diuxXo":
-            piece = _int_field(arg, conv, width, prec, left, zero, alt,
-                               comma, plus, space)
-        elif conv == "c":
-            t = "" if arg is None else value_text(arg)
-            piece = _pad_field(t[:1] if t else "\x00", width, left, False)
-        elif conv in "szw":
-            if arg is None:
-                t = "(NULL)" if conv == "w" else ""
-            else:
-                t = value_text(arg)
-            b = _to_bytes(t)
-            if prec is not None:
-                b = b[:prec]
-            if width > len(b):
-                pad = b" " * (width - len(b))
-                b = b + pad if left else pad + b
-            piece = b.decode("utf-8", "surrogateescape")
-        elif conv == "q":
-            if arg is None:
-                piece = "(NULL)"
-            else:
-                piece = value_text(arg).replace("'", "''")
-        elif conv == "Q":
-            if arg is None:
-                piece = "NULL"
-            else:
-                piece = "'" + value_text(arg).replace("'", "''") + "'"
-        elif conv in "fegG":
-            piece = _float_field(arg, width, prec, left, zero, conv,
-                                 comma, alt)
-        elif conv == "r":
-            r = 0 if arg is None else to_int64(arg)
-            a = -r if r < 0 else r
-            if a % 100 in (11, 12, 13):
-                suf = "th"
-            elif a % 10 == 1:
-                suf = "st"
-            elif a % 10 == 2:
-                suf = "nd"
-            elif a % 10 == 3:
-                suf = "rd"
-            else:
-                suf = "th"
-            piece = ("-" if r < 0 else "") + str(a) + suf
-        else:                       # conv == "p"
-            r = 0 if arg is None else to_int64(arg)
-            piece = format(r & _U64, "X")
+        if width >= _LIMIT:
+            # the field would be at least this long: NULL without
+            # building (probed: '%2000000000d' is instant NULL)
+            return None
+        if prec is not None and prec >= _LIMIT and conv in "diuxXocp":
+            return None          # the padded digits alone would be
+                                 # 10^9 or more characters
+        if conv == "%":
+            piece = _pad_field("%", width, left, False)
+        else:
+            if conv not in _CONVS:
+                return None
+            arg = args[ai] if ai < nargs else None
+            ai += 1
+            if conv in "diuxXo" or conv == "p":
+                piece = _int_field(arg, conv, width, prec, left, zero,
+                                   alt, comma, sign)
+            elif conv == "c":
+                # the FIRST character of the value's text, repeated
+                # max(prec,1) times (probed: '%.2c' of 65 is '66',
+                # '%.0c' is '6', of NULL is '\x00')
+                t = "" if arg is None else value_text(arg)
+                ch = t[:1] if t else "\x00"
+                count = prec if prec else 1
+                body = ch * count
+                piece = _pad_field(body, width, left, False)
+            elif conv in "szw":
+                if arg is None:
+                    t = "(NULL)" if conv == "w" else ""
+                else:
+                    t = value_text(arg)
+                b = _to_bytes(t)
+                if prec is not None:
+                    b = b[:prec]
+                if width > len(b):
+                    if total + width >= _LIMIT:
+                        return None
+                    pad = b" " * (width - len(b))
+                    b = b + pad if left else pad + b
+                piece = b.decode("utf-8", "surrogateescape")
+            elif conv == "q":
+                if arg is None:
+                    piece = "(NULL)"
+                    if prec is not None:
+                        piece = piece[:prec]
+                else:
+                    t = value_text(arg)
+                    if prec is not None:
+                        t = t[:prec]
+                    piece = t.replace("'", "''")
+                piece = _pad_field(piece, width, left, False)
+            elif conv == "Q":
+                # NULL keeps the bare truncated 'NULL' (probed:
+                # '%.2Q' is 'NU'); a value is quoted AFTER the
+                # truncation (probed: '%.2Q' of 'abc' is "'ab'")
+                if arg is None:
+                    piece = "NULL"
+                    if prec is not None:
+                        piece = piece[:prec]
+                else:
+                    t = value_text(arg)
+                    if prec is not None:
+                        t = t[:prec]
+                    piece = "'" + t.replace("'", "''") + "'"
+                piece = _pad_field(piece, width, left, False)
+            elif conv in "fegG":
+                piece = _float_field(arg, width, prec, left, zero, conv,
+                                     comma, alt, sign)
+            else:                # conv == "r"
+                r = 0 if arg is None else to_int64(arg)
+                a = -r if r < 0 else r
+                if a % 100 in (11, 12, 13):
+                    suf = "th"
+                elif a % 10 == 1:
+                    suf = "st"
+                elif a % 10 == 2:
+                    suf = "nd"
+                elif a % 10 == 3:
+                    suf = "rd"
+                else:
+                    suf = "th"
+                sgn = "-" if r < 0 else sign
+                body = str(a) + suf
+                if zero and width > len(sgn) + len(body):
+                    piece = (sgn + "0" * (width - len(sgn) - len(body))
+                             + body)
+                else:
+                    piece = _pad_field(sgn + body, width, left, False)
+        if total + len(piece) >= _LIMIT:
+            # this field would take the result to 10^9 or more
+            return None
         out.append(piece)
+        total += len(piece)
     return "".join(out)
 
 
@@ -888,19 +984,40 @@ def _f_unicode(name, args):
 
 
 def _f_unhex(name, args):
+    # unhex(X) and unhex(X, Y) (both take 1 or 2 arguments; a second
+    # argument that is not exactly one character of TEXT is ignored,
+    # probed: unhex('4142','42') is x'4142' decoded). Any value goes
+    # through its text: unhex(10) is x'10' (probed), unhex(5) is NULL
+    # (odd length). A one-character separator Y that is not itself a
+    # hex digit may sit between hex-digit PAIRS: the digits so far
+    # must be an even count when it appears (probed: unhex('4 4',' ')
+    # is NULL, unhex('41  42',' ') is x'4142', unhex('00','0') is
+    # x'00' because '0' is a hex digit and digits win). Anything
+    # else that is not a hex digit makes the result NULL.
     v = args[0]
     if v is None:
         return None
-    if isinstance(v, bytes):
-        v = value_text(v)
-    elif not isinstance(v, str):
-        return None            # probed: unhex(5) is NULL
-    if len(v) % 2 != 0:
-        return None
-    for c in v:
-        if c not in _HEX_DIGITS:
+    sep = None
+    if len(args) > 1:
+        if args[1] is None:
+            return None            # probed: unhex('4142',NULL) is NULL
+        sep = value_text(args[1])
+        if len(sep) != 1:
+            sep = None             # ignored, not an error (probed)
+    s = value_text(v)
+    digits = []
+    count = 0
+    for c in s:
+        if c in _HEX_DIGITS:
+            digits.append(c)
+            count += 1
+        elif sep is not None and c == sep and count % 2 == 0:
+            continue               # a separator between pairs
+        else:
             return None
-    return bytes.fromhex(v)
+    if count % 2 != 0:
+        return None
+    return bytes.fromhex("".join(digits))
 
 
 def _f_zeroblob(name, args):
@@ -989,7 +1106,7 @@ ARITY = {
     "substring": (2, 3),
     "trim": (1, 2),
     "unicode": (1, 1),
-    "unhex": (1, 1),
+    "unhex": (1, 2),
     "upper": (1, 1),
     "zeroblob": (1, 1),
     "like": (2, 3),

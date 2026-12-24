@@ -2,7 +2,7 @@
 
 A test of **Qwen4**, a language model that runs on one home PC. It gets three jobs that have right and wrong answers: a SQL database, a compiler to WebAssembly, and a live shared text editor. All project code here is written by Qwen4. This report is updated after every try.
 
-**Status, Dec 24, 2026: early.** The storage engine (files, page cache, B+tree, transactions and crash recovery), the SQL parser and the calculation of expressions pass all hidden tests. SQL functions are in progress.
+**Status, Dec 24, 2026: early.** The storage engine (files, page cache, B+tree, transactions and crash recovery), the SQL parser and the calculation of expressions pass all hidden tests. SQL functions are half done. The work is paused until Dec 25.
 
 ## 1. Question and answer so far
 
@@ -52,6 +52,7 @@ Rules that changed on the way:
 | 1.3b Values and operators | 1 | TIME: two small bugs left | 60 |
 | 1.3b Values and operators | 2 | **PASS** | 29 |
 | 1.3c Functions, LIKE, GLOB | 1 | TIME: some LIKE searches never end | 60 |
+| 1.3c Functions, LIKE, GLOB | 2 | PAUSED by us, not a used try | 27 |
 
 | Passed first try | Passed after fixes | Failed | Not finished |
 |---|---|---|---|
